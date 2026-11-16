@@ -209,7 +209,8 @@ def test_signal_targets_topic_registered():
 
 def test_signal_targets_uses_signal_bot_watchlist(monkeypatch):
     """단일 진실 유지 — 별도 목록을 만들지 않고 signal_bot이 스캔하는 목록을 그대로 보여준다."""
-    import types, sys
+    import types
+    import sys
     stub = types.ModuleType("signal_bot")
     stub.format_watchlist = lambda: "📡 목록 본문"
     sys.modules["signal_bot"] = stub
@@ -220,7 +221,8 @@ def test_signal_targets_uses_signal_bot_watchlist(monkeypatch):
 
 
 def test_signal_targets_degrades_gracefully(monkeypatch):
-    import types, sys
+    import types
+    import sys
     stub = types.ModuleType("signal_bot")
     def boom():
         raise RuntimeError("DB 없음")

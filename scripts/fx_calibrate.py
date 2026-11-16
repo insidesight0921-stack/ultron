@@ -298,7 +298,6 @@ def format_report(fx: dict, kospi: dict, *, window: int,
 
 def _cli() -> int:
     import argparse
-    import json
     import sys
     from pathlib import Path
 
@@ -329,29 +328,30 @@ def _cli() -> int:
         return 1
     fx = {str(d): float(v) for d, v in series}
 
-    import price_sanity as ps
 
     # **받은 원자료를 남긴다.** 매번 다시 받아야 하면 재측정이 네트워크에
     # 묶이고, 네트워크가 막힌 곳에서는 아무도 다시 재지 못한다.
+    #
+    # **덮어쓰지 않는다(2026-11-12).** `--months 3`으로 돌리면 같은 날짜 파일의
+    # 더 긴 이력이 3개월로 줄었다. 병합 쓰기 한 곳(`series_cache.merge_write`)을 쓴다.
     try:
-        out_dir = ps._cache_root() / "fx"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        last = max(fx)
-        (out_dir / f"usdkrw_{last}.json").write_text(
-            json.dumps({"pair": "USD/KRW", "source": "ECOS 731Y001",
-                        "as_of": last,
-                        "series": {"date": sorted(fx),
-                                   "close": [fx[d] for d in sorted(fx)]}},
-                       ensure_ascii=False), encoding="utf-8")
-        print(f"  (원자료 {len(fx)}일 캐시에 저장: cache/fx/usdkrw_{last}.json)")
+        import series_cache as sc
+
+        days = sorted(fx)
+        wrote = sc.merge_write("fx", days, [fx[d] for d in days],
+                               meta={"pair": "USD/KRW", "source": "ECOS 731Y001"})
+        print(f"  (원자료 {len(fx)}일 → 캐시 {wrote['rows']}일"
+              f"[{wrote['status']}]: {Path(wrote['path'] or '').name})")
     except OSError as exc:
         print(f"  (캐시 저장 실패 — 측정은 계속합니다: {exc})")
 
-    files = sorted((ps._cache_root() / "indices").glob("market_index_KOSPI_*.json"))
-    if not files:
+    import series_cache as sc
+
+    kospi_payload = sc.load_latest("index_kospi")
+    if not kospi_payload:
         print("❌ KOSPI 캐시가 없습니다.")
         return 1
-    kp = json.loads(files[-1].read_text(encoding="utf-8"))["series"]
+    kp = kospi_payload["series"]
     kospi = {str(d): float(c) for d, c in zip(kp["date"], kp["close"])}
 
     print()

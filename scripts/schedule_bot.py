@@ -450,7 +450,7 @@ def add_event(
     log.info(
         f"📅 일정 등록 #{event_id}: {title} @ {iso}"
         f"{' [' + rrule_freq + ']' if rrule_freq else ''}"
-        f"{f' (사전알림 ' + str(pn_list) + '분)' if pn_list else ''}"
+        f"{' (사전알림 ' + str(pn_list) + '분)' if pn_list else ''}"
     )
     return int(event_id)
 
@@ -952,6 +952,89 @@ def advance_recurring(event_id: int, db_path: Path | str = DEFAULT_DB_PATH) -> s
         )
     log.info(f"🔁 반복 일정 #{event_id} 다음 발화: {nxt}")
     return nxt
+
+
+# ─── 밀린 반복 일정 따라잡기 (2026-11-12) ─────────────
+#
+# 반복 일정은 **메인 알림을 보낸 직후에만** 다음 회차로 넘어간다(`advance_recurring`).
+# 그리고 `due_for_notification`은 `when_at >= now − 12h`인 일정만 본다. 둘을 합치면:
+# Mac이 12시간 넘게 꺼져 있으면 "매일 7시" 일정의 `when_at`이 과거에 박힌 채
+# **알림도 안 오고 다음 회차로도 안 넘어간다.** 영영.
+#
+# 그래서 grace보다 오래 밀린 반복 일정을 따로 찾아 앞으로 당긴다. 당기는 곳은
+# "지금"이 아니라 **grace 창의 시작(now − grace) 이후 첫 회차**다 — 그 회차가 아직
+# grace 안이면 평소 규칙대로 늦게라도 알림이 가고, 그보다 오래된 회차만 건너뛴다.
+# (꺼져 있던 시간이 4시간이면 늦은 알림이 오는데 3일이면 안 오는 식으로 갈리지 않게.)
+
+
+def plan_recurring_catch_up(events: list[dict], now: datetime,
+                            grace_seconds: int) -> list[dict]:
+    """grace보다 오래 밀린 반복 일정과 옮길 시각(순수).
+
+    돌려주는 항목: {"id", "title", "chat_id", "from", "to", "late"}.
+    `late`가 참이면 옮긴 회차가 이미 지난 시각(grace 안)이다 — 늦은 메인 알림은 가되,
+    "N분 전" 사전 알림은 의미가 없으니 호출부가 보낸 것으로 친다.
+    반복이 끝난 일정(`rrule_until` 도달)은 건드리지 않는다.
+    """
+    from datetime import timedelta as _td
+
+    floor = now - _td(seconds=grace_seconds)
+    floor_iso = floor.strftime("%Y-%m-%dT%H:%M:%S")
+    plan: list[dict] = []
+    for ev in events:
+        if not ev.get("rrule_freq") or ev.get("completed"):
+            continue
+        when_at = str(ev.get("when_at") or "")
+        if not when_at or when_at >= floor_iso:
+            continue
+        nxt = next_occurrence(when_at, ev.get("rrule_freq"), ev.get("rrule_byday"),
+                              ev.get("rrule_until"), after=floor)
+        if nxt is None or nxt <= when_at:
+            continue
+        plan.append({
+            "id": int(ev["id"]), "title": ev.get("title"), "chat_id": ev.get("chat_id"),
+            "from": when_at, "to": nxt,
+            "late": nxt <= now.strftime("%Y-%m-%dT%H:%M:%S"),
+        })
+    return plan
+
+
+def catch_up_recurring(
+    *,
+    now: datetime | None = None,
+    grace_seconds: int = 12 * 60 * 60,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> list[dict]:
+    """grace보다 오래 밀린 반복 일정을 앞으로 당긴다. 옮긴 항목 목록을 돌려준다.
+
+    봇 기동 직후와 그 뒤 주기적으로 부른다. 밀린 것이 없으면 아무것도 쓰지 않는다.
+    """
+    now = now or datetime.now()
+    with _LOCK, _conn(db_path) as con:
+        rows = con.execute(
+            "SELECT * FROM events WHERE completed = 0 "
+            "AND rrule_freq IS NOT NULL AND rrule_freq != ''"
+        ).fetchall()
+        plan = plan_recurring_catch_up([_row_to_dict(r) for r in rows], now, grace_seconds)
+        moved: list[dict] = []
+        for item in plan:
+            # `when_at`이 그대로일 때만 옮긴다 — 그 사이 알림 경로가 먼저 넘겼으면 둔다.
+            cur = con.execute(
+                "UPDATE events SET when_at = ?, notified = 0, pre_notified = ? "
+                "WHERE id = ? AND when_at = ?",
+                (item["to"], 1 if item["late"] else 0, item["id"], item["from"]),
+            )
+            if cur.rowcount <= 0:
+                continue
+            con.execute(
+                "UPDATE event_pre_notifications SET notified = ? WHERE event_id = ?",
+                (1 if item["late"] else 0, item["id"]),
+            )
+            moved.append(item)
+    for item in moved:
+        log.info("⏭ 밀린 반복 일정 #%s: %s → %s%s", item["id"], item["from"], item["to"],
+                 " (늦은 알림 대상)" if item["late"] else "")
+    return moved
 
 
 def mark_notified(event_id: int, db_path: Path | str = DEFAULT_DB_PATH) -> bool:

@@ -784,7 +784,7 @@ def test_fundamental_and_cap_adapters_use_data_api_first(monkeypatch):
         def latest_factors(self, market):
             return {
                 "market": market,
-                "as_of": "20260821",
+                "as_of": qb.datetime.now().strftime("%Y%m%d"),
                 "fundamentals": _fake_fundamentals(),
                 "market_caps": _fake_caps(),
             }
@@ -803,6 +803,46 @@ def test_fundamental_and_cap_adapters_use_data_api_first(monkeypatch):
     )
     assert qb.fetch_fundamentals("KOSPI") == _fake_fundamentals()
     assert qb.fetch_market_caps("KOSPI") == _fake_caps()
+    assert qb.factor_status("KOSPI")["source"] == "api"
+
+
+class _StaleFactorClient:
+    """수집이 6주 전에 멈춘 Data API — 예전에는 이 스냅샷이 그대로 쓰였다."""
+
+    def latest_factors(self, market):
+        return {"market": market, "as_of": "20261001",
+                "fundamentals": _fake_fundamentals(), "market_caps": _fake_caps()}
+
+
+def test_a_stale_factor_snapshot_is_not_used_as_current(monkeypatch):
+    seen = []
+    monkeypatch.setenv("AI_AGENT_DATA_API_ENABLED", "1")
+    monkeypatch.setattr(qb, "_DATA_API_CLIENT", _StaleFactorClient())
+    monkeypatch.setattr(qb, "fetch_fundamental_data",
+                        lambda day, market="KOSPI": seen.append("f") or {"005930": {"PBR": 9.9}})
+    monkeypatch.setattr(qb, "fetch_market_cap_data",
+                        lambda day, market="KOSPI": seen.append("c") or {"005930": 1.0})
+
+    assert qb.fetch_fundamentals("KOSPI") == {"005930": {"PBR": 9.9}}   # 낡은 API 값이 아니다
+    assert qb.fetch_market_caps("KOSPI") == {"005930": 1.0}
+    assert seen == ["f", "c"]
+    assert qb.factor_status("KOSPI")["source"] == "collector"
+
+
+def test_a_stale_snapshot_with_no_live_source_is_refused_with_its_date(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("KRX down")
+
+    monkeypatch.setenv("AI_AGENT_DATA_API_ENABLED", "1")
+    monkeypatch.setattr(qb, "_DATA_API_CLIENT", _StaleFactorClient())
+    monkeypatch.setattr(qb, "fetch_fundamental_data", boom)
+    monkeypatch.setattr(qb, "fetch_market_cap_data", boom)
+
+    assert qb.fetch_fundamentals("KOSPI") == {}      # 묵은 값을 내주지 않는다
+    assert qb.fetch_market_caps("KOSPI") == {}
+    status = qb.factor_status("KOSPI")
+    assert status["fresh"] is False and status["source"] == "none"
+    assert "20261001" in status["reason"]            # 언제 멈췄는지는 남는다
 
 
 def _stub_ohlcv(monkeypatch):
@@ -1170,7 +1210,6 @@ def test_load_ohlcv_cache_api_failure_falls_back(tmp_path, monkeypatch):
 def test_load_ohlcv_cache_ttl_expired(tmp_path, monkeypatch):
     """파일 mtime이 TTL 초과면 None."""
     import os
-    import time
     monkeypatch.setattr(qb, "_OHLCV_CACHE_DIR", tmp_path)
     monkeypatch.setattr(qb, "OHLCV_TTL_SEC", 1)  # 1초 TTL
     qb._save_ohlcv_cache("005930", "20260513", pd.Series([100.0]))
@@ -1442,3 +1481,273 @@ def test_the_note_reads_the_ledger(tmp_path):
 def test_a_missing_ledger_says_unmeasured_not_verified(tmp_path):
     line = qb.validation_note(tmp_path / "없음.json")
     assert "미측정" in line
+
+
+# ─── 커버리지: 무엇이 빠졌는지 함께 돌려준다 (2026-11-12) ─────────────
+#
+# 월 첫 영업일 09:30에는 오늘 날짜 캐시가 없어 전 종목이 실시간 조회로 간다.
+# 3초 안에 못 받은 종목은 INFO 한 줄로 빠졌고, 보유 종목이 그렇게 빠지면
+# 다음 단계가 「추천 탈락 = 퇴출」로 읽었다.
+
+
+def _dated_payload(ticker, *, last_date, growth=1.001, n=280, as_of=None):
+    return {"ticker": ticker, "as_of": as_of or qb.datetime.now().strftime("%Y%m%d"),
+            "series": {"date": [last_date] * n,
+                       "close": [100.0 * (growth ** i) for i in range(n)]}}
+
+
+def _days_back(n):
+    return (qb.datetime.now() - qb.timedelta(days=n)).strftime("%Y%m%d")
+
+
+def _isolate_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(qb, "_OHLCV_CACHE_DIR", tmp_path)
+    monkeypatch.delenv("AI_AGENT_DATA_API_ENABLED", raising=False)
+
+
+def test_full_coverage_is_reported_and_passes(tmp_path, monkeypatch):
+    _isolate_cache(monkeypatch, tmp_path)
+    _stub_ohlcv(monkeypatch)
+    recs, coverage = qb.recommend_with_coverage(
+        phase="Recovery", universe=_fake_universe(), top_n=2,
+        fundamentals=_fake_fundamentals(), market_caps=_fake_caps())
+    assert len(recs) == 2
+    assert coverage["universe"] == 4 and coverage["scored"] == 4
+    assert coverage["coverage"] == 1.0 and coverage["unscored"] == []
+    assert qb.coverage_ok(coverage)
+    assert qb.coverage_problems(coverage) == []
+
+
+def test_recommend_top_n_still_returns_a_plain_list(tmp_path, monkeypatch):
+    _isolate_cache(monkeypatch, tmp_path)
+    _stub_ohlcv(monkeypatch)
+    recs = qb.recommend_top_n(
+        phase="Recovery", universe=_fake_universe(), top_n=3,
+        fundamentals=_fake_fundamentals(), market_caps=_fake_caps())
+    assert isinstance(recs, list) and len(recs) == 3
+    assert all(isinstance(r, qb.StockRecommendation) for r in recs)
+
+
+def test_a_quote_timeout_is_reported_as_unscored_not_as_not_recommended(
+        tmp_path, monkeypatch):
+    """보유 종목이 시세 시간 초과로 빠지면 「탈락」이 아니라 「미산출」이다."""
+    import threading
+
+    _isolate_cache(monkeypatch, tmp_path)
+    release = threading.Event()
+
+    def fake_fetch(ticker, start, end):
+        if ticker == "000660":
+            release.wait(30)                      # 응답 없는 상류
+            return None
+        return qb._close_frame([100.0 * (1.001 ** i) for i in range(280)], end)
+
+    monkeypatch.setattr(qb, "fetch_ohlcv_cached", fake_fetch)
+    try:
+        recs, coverage = qb.recommend_with_coverage(
+            phase="Recovery", universe=_fake_universe(), top_n=4,
+            fundamentals=_fake_fundamentals(), market_caps=_fake_caps(),
+            held=["000660", "005930"], quote_timeout=0.2)
+    finally:
+        release.set()
+
+    assert "000660" not in {r.ticker for r in recs}
+    assert coverage["dropped_timeout"] == 1 and coverage["dropped_other"] == 0
+    assert coverage["unscored"] == [
+        {"ticker": "000660", "name": "SK하이닉스", "reason": "timeout"}]
+    assert qb.unscored_tickers(coverage) == {"000660"}
+    assert coverage["held_unscored"] == ["000660"]      # 보유 종목 — 퇴출시키면 안 된다
+    assert not qb.coverage_ok(coverage)                 # 3/4 = 75% < 90%
+    text = qb.format_coverage(coverage)
+    assert "커버리지 3/4" in text and "시세 시간 초과 1" in text
+    assert "미산출" in text and "000660" in text
+
+
+def test_a_failed_live_quote_falls_back_to_a_recent_cache(tmp_path, monkeypatch):
+    """지난주 스캔이 남긴 캐시가 계약 안이면 그것으로 점수를 내고 기준일을 남긴다."""
+    import json
+
+    _isolate_cache(monkeypatch, tmp_path)
+    recent = _days_back(3)
+    for ticker, _name in _fake_universe():
+        payload = _dated_payload(ticker, last_date=recent)
+        (tmp_path / f"{ticker}_{recent}.json").write_text(
+            json.dumps(payload["series"]), encoding="utf-8")
+    monkeypatch.setattr(qb, "fetch_ohlcv_cached", lambda *a, **k: None)   # 실시간 실패
+
+    recs, coverage = qb.recommend_with_coverage(
+        phase="Recovery", universe=_fake_universe(), top_n=4,
+        fundamentals=_fake_fundamentals(), market_caps=_fake_caps())
+
+    assert len(recs) == 4
+    assert coverage["from_cache_fallback"] == 4
+    assert coverage["as_of_min"] == coverage["as_of_max"] == recent
+    assert all(r.price_as_of == recent for r in recs)
+    assert "최근 캐시 사용 4종목" in qb.format_coverage(coverage)
+
+
+def test_a_cache_that_is_too_old_is_not_used_as_a_fallback(tmp_path, monkeypatch):
+    import json
+
+    _isolate_cache(monkeypatch, tmp_path)
+    old = _days_back(30)
+    for ticker, _name in _fake_universe():
+        (tmp_path / f"{ticker}_{old}.json").write_text(
+            json.dumps(_dated_payload(ticker, last_date=old)["series"]), encoding="utf-8")
+    monkeypatch.setattr(qb, "fetch_ohlcv_cached", lambda *a, **k: None)
+
+    recs, coverage = qb.recommend_with_coverage(
+        phase="Recovery", universe=_fake_universe(),
+        fundamentals=_fake_fundamentals(), market_caps=_fake_caps())
+
+    assert recs == [] and coverage["scored"] == 0
+    assert coverage["dropped"] == {"no_data": 4}
+    assert not qb.coverage_ok(coverage)
+
+
+def test_bars_that_stopped_weeks_ago_are_unscored_even_when_requested_today(
+        tmp_path, monkeypatch):
+    """as_of(요청일)는 오늘인데 마지막 봉이 3주 전 — 예전에는 그대로 점수가 났다."""
+    _isolate_cache(monkeypatch, tmp_path)
+    stale, fresh = _days_back(21), _days_back(1)
+    monkeypatch.setattr(
+        qb, "_collect_ohlcv",
+        lambda ticker, start, end: _dated_payload(
+            ticker, last_date=stale if ticker == "207940" else fresh, as_of=end))
+
+    recs, coverage = qb.recommend_with_coverage(
+        phase="Recovery", universe=_fake_universe(), top_n=4,
+        fundamentals=_fake_fundamentals(), market_caps=_fake_caps())
+
+    assert "207940" not in {r.ticker for r in recs}
+    assert coverage["dropped"] == {"stale": 1}
+    assert coverage["as_of_max"] == fresh
+
+
+def test_missing_fundamentals_are_reported_instead_of_collapsing_silently(
+        tmp_path, monkeypatch):
+    """팩터 스냅샷이 비면 종합점수가 모멘텀·저변동만으로 계산된다 — 그 사실을 말한다."""
+    _isolate_cache(monkeypatch, tmp_path)
+    _stub_ohlcv(monkeypatch)
+    recs, coverage = qb.recommend_with_coverage(
+        phase="Recovery", universe=_fake_universe(), top_n=2,
+        fundamentals={}, market_caps={})
+
+    assert len(recs) == 2                                  # 점수는 난다
+    assert coverage["factor_missing_rate"]["Value"] == 1.0
+    assert coverage["factor_missing_rate"]["Momentum"] == 0.0
+    assert set(coverage["factors_degraded"]) == {"Value", "Quality", "Size"}
+    assert not qb.coverage_ok(coverage)
+    assert any("Value" in p and "결측률" in p for p in qb.coverage_problems(coverage))
+
+
+def test_a_stale_factor_snapshot_shows_up_in_the_coverage_with_its_date(
+        tmp_path, monkeypatch):
+    _isolate_cache(monkeypatch, tmp_path)
+    _stub_ohlcv(monkeypatch)
+    monkeypatch.setenv("AI_AGENT_DATA_API_ENABLED", "1")
+
+    class Client(_StaleFactorClient):
+        def latest_ohlcv(self, ticker):
+            return None
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("KRX down")
+
+    monkeypatch.setattr(qb, "_DATA_API_CLIENT", Client())
+    monkeypatch.setattr(qb, "fetch_fundamental_data", boom)
+    monkeypatch.setattr(qb, "fetch_market_cap_data", boom)
+
+    recs, coverage = qb.recommend_with_coverage(
+        phase="Recovery", universe=_fake_universe(), top_n=2)
+
+    assert coverage["factor_status"]["KOSPI"]["fresh"] is False
+    text = qb.format_coverage(coverage)
+    assert "팩터 스냅샷 KOSPI 미사용" in text and "20261001" in text
+    assert not qb.coverage_ok(coverage)
+
+
+def test_an_uncomputed_recommendation_is_unknown_not_fully_covered():
+    recs, coverage = qb.recommend_with_coverage(phase="Sideways", universe=_fake_universe())
+    assert recs == [] and coverage["coverage"] is None
+    assert not qb.coverage_ok(coverage)
+    assert not qb.coverage_ok(None)
+    assert "판정 불가" in qb.format_coverage(coverage)
+
+
+def test_the_recommendation_text_states_its_coverage(tmp_path, monkeypatch):
+    _isolate_cache(monkeypatch, tmp_path)
+    _stub_ohlcv(monkeypatch)
+    recs, coverage = qb.recommend_with_coverage(
+        phase="Recovery", universe=_fake_universe(), top_n=2,
+        fundamentals=_fake_fundamentals(), market_caps=_fake_caps())
+    text = qb.format_recommendations("Recovery", recs, coverage=coverage)
+    assert "커버리지 4/4 (100%)" in text
+    assert "커버리지" not in qb.format_recommendations("Recovery", recs)   # 예전 호출은 그대로
+
+
+def _snap_for_bundle():
+    return qb.PhaseSnapshot(
+        phase_kr="Recovery", phase_us="Recovery", cli_kr_level=99.0,
+        cli_kr_momentum=0.1, cli_us_level=99.0, cli_us_momentum=0.1,
+        bsi_trend=0.1, consensus_phase="Recovery", confidence=1.0,
+        needs_recheck=False)
+
+
+def test_one_call_returns_the_text_and_the_list_from_a_single_computation(
+        tmp_path, monkeypatch):
+    """글과 실행 목록을 따로 계산하면 둘이 어긋날 수 있다 — 한 번만 계산한다."""
+    _isolate_cache(monkeypatch, tmp_path)
+    _stub_ohlcv(monkeypatch)
+    calls = []
+    real = qb.recommend_with_coverage
+
+    def counting(*args, **kwargs):
+        calls.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(qb, "snapshot", lambda months=24: _snap_for_bundle())
+    monkeypatch.setattr(qb, "recommend_with_coverage", counting)
+    import kium_bot
+    monkeypatch.setattr(kium_bot, "fetch_universe", lambda market="KOSPI200": _fake_universe())
+    monkeypatch.setattr(qb, "fetch_fundamentals", lambda market="KOSPI": _fake_fundamentals())
+    monkeypatch.setattr(qb, "fetch_market_caps", lambda market="KOSPI": _fake_caps())
+    monkeypatch.setattr(qb, "validation_note", lambda path=None: "검증 메모")
+
+    bundle = qb.recommend_bundle(top_n=2, held=["005930"])
+
+    assert len(calls) == 1 and calls[0]["held"] == ["005930"]
+    assert bundle.phase == "Recovery" and bundle.ok is True and bundle.error == ""
+    assert len(bundle.recs) == 2
+    for rec in bundle.recs:                       # 글의 종목 = 실행할 종목
+        assert f"({rec.ticker})" in bundle.text
+    assert "커버리지 4/4" in bundle.text
+    assert bundle.coverage["scored"] == 4
+
+
+def test_the_bundle_reports_an_undetermined_phase_without_raising(monkeypatch):
+    snap = _snap_for_bundle()
+    snap.consensus_phase = None
+    monkeypatch.setattr(qb, "snapshot", lambda months=24: snap)
+    monkeypatch.setattr(qb, "validation_note", lambda path=None: "검증 메모")
+    bundle = qb.recommend_bundle()
+    assert bundle.recs == [] and bundle.ok is False and bundle.phase is None
+    assert bundle.error == "국면 판정 없음" and "종목 추천 불가" in bundle.text
+
+    monkeypatch.setattr(qb, "snapshot",
+                        lambda months=24: (_ for _ in ()).throw(RuntimeError("FRED down")))
+    failed = qb.recommend_bundle()
+    assert failed.ok is False and "FRED down" in failed.error
+
+
+def test_run_recommend_uses_the_same_single_computation(tmp_path, monkeypatch):
+    _isolate_cache(monkeypatch, tmp_path)
+    _stub_ohlcv(monkeypatch)
+    import kium_bot
+    monkeypatch.setattr(qb, "snapshot", lambda months=24: _snap_for_bundle())
+    monkeypatch.setattr(kium_bot, "fetch_universe", lambda market="KOSPI200": _fake_universe())
+    monkeypatch.setattr(qb, "fetch_fundamentals", lambda market="KOSPI": _fake_fundamentals())
+    monkeypatch.setattr(qb, "fetch_market_caps", lambda market="KOSPI": _fake_caps())
+    monkeypatch.setattr(qb, "validation_note", lambda path=None: "검증 메모")
+    text, sources = qb.run("recommend", top_n=2)
+    assert sources == [] and "커버리지 4/4" in text

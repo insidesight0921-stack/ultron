@@ -10,7 +10,6 @@ v3.10 coding_bot 단위 테스트.
 - 시스템 프롬프트 size sanity
 """
 from __future__ import annotations
-from unittest.mock import patch
 
 import pytest
 

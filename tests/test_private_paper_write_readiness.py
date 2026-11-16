@@ -1,188 +1,101 @@
+"""Paper 호출자 정책표가 **실제 규칙**인지 확인한다.
+
+2026-11-12까지 이 파일은 활성화 번들의 정책표 사본을 코드 표와 대조하는 readiness를
+검사했다. 사본 대조는 없앴고, 표는 identity 발급과 executor 실행 직전 검사에서 쓰인다
+(executor 쪽 거부는 test_private_paper_write_consumer.py가 본다).
+"""
 from __future__ import annotations
 
-import hashlib
-from dataclasses import replace
-from datetime import datetime
+from pathlib import Path
 
 import pytest
 
 import paper_db
+import paper_trade_identity
 from private_paper_write_readiness import (
+    PAPER_EXPLICIT_APPROVAL_MODE,
+    PAPER_NON_EMPTY_TABLES,
+    PAPER_PARK_APPROVAL_MODE,
     PAPER_POLICY_APPROVAL_MODE,
+    PAPER_POLICY_APPROVAL_MODES,
+    PAPER_REQUIRED_TABLES,
     PAPER_TARGET_CALLER_POLICIES,
     PaperCallerPolicy,
-    PaperWriteReadinessError,
-    PaperWriteReadinessEvidence,
-    assess_paper_write_readiness,
-    require_paper_write_readiness,
+    paper_caller_policy,
 )
+from private_write_readiness import assess_private_database
 
 
-NOW = datetime.now().astimezone()
+def test_policy_table_is_the_exact_reviewed_matrix():
+    """표를 고치면 이 테스트도 같이 고쳐야 한다 — 누가 무엇을 승인 없이 할 수 있는지가 여기 있다."""
+    assert {
+        policy.caller: (policy.operations, policy.approval_mode)
+        for policy in PAPER_TARGET_CALLER_POLICIES
+    } == {
+        "paper-ui": (("paper.buy", "paper.sell"), PAPER_EXPLICIT_APPROVAL_MODE),
+        "telegram-intraday": (("paper.sell",), PAPER_POLICY_APPROVAL_MODE),
+        "telegram-kium": (("paper.buy", "paper.sell"), PAPER_EXPLICIT_APPROVAL_MODE),
+        "telegram-quant": (("paper.buy", "paper.sell"), PAPER_EXPLICIT_APPROVAL_MODE),
+        "telegram-pending": (("paper.buy",), PAPER_EXPLICIT_APPROVAL_MODE),
+        "telegram-idle-cash": (("paper.buy", "paper.sell"), PAPER_PARK_APPROVAL_MODE),
+    }
 
 
-def _evidence(tmp_path, private_write_readiness_evidence_factory):
-    database = (tmp_path / "paper-readiness" / "paper.db").resolve()
+def test_only_the_parking_policy_may_buy_without_a_person():
+    unattended_buyers = {
+        policy.caller
+        for policy in PAPER_TARGET_CALLER_POLICIES
+        if policy.approval_mode in PAPER_POLICY_APPROVAL_MODES
+        and "paper.buy" in policy.operations
+    }
+    assert unattended_buyers == {"telegram-idle-cash"}
+
+
+def test_caller_lookup_normalizes_and_rejects_unknown_callers():
+    assert paper_caller_policy(" Paper-UI ").caller == "paper-ui"
+    for unknown in ("", None, "telegram", "paper-ui2", "operator-cli"):
+        assert paper_caller_policy(unknown) is None
+
+
+def test_policy_rejects_non_string_fields():
+    with pytest.raises(TypeError):
+        PaperCallerPolicy(caller=1, operations=("paper.buy",), approval_mode="x")
+    with pytest.raises(TypeError):
+        PaperCallerPolicy(caller="a", operations=["paper.buy"], approval_mode="x")
+
+
+def test_identity_issuer_reads_the_same_table():
+    assert paper_trade_identity.PAPER_IDENTITY_CALLERS == {
+        policy.caller for policy in PAPER_TARGET_CALLER_POLICIES
+    }
+    with pytest.raises(ValueError):
+        paper_trade_identity.build_paper_trade_write_identity(
+            caller="telegram-intraday",
+            operation="paper.buy",  # 장중 모니터는 매도만
+            slot_id=1,
+            actor_id="a",
+            source_event_id="e",
+            item_key="k",
+        )
+
+
+def test_no_second_copy_of_the_table_is_compared_at_startup():
+    """번들 속 사본과 대조하던 코드가 되살아나면 정책표 수정이 다시 재발급을 요구한다."""
+    source = (
+        Path(__file__).resolve().parents[1] / "scripts" / "private_write_runtime.py"
+    ).read_text(encoding="utf-8")
+    assert "PAPER_TARGET_CALLER_POLICIES" not in source
+    assert "caller_policies" in source  # 읽지 않는 필드로 문서화돼 있다
+
+
+def test_seeded_paper_database_satisfies_the_schema_requirement(tmp_path):
+    database = (tmp_path / "private" / "paper.db").resolve()
     paper_db.ensure_seed(db_path=database, seed_capital=100_000_000)
-    private = private_write_readiness_evidence_factory(database)
-    return PaperWriteReadinessEvidence(
-        private_write_evidence=private,
-        caller_policies=PAPER_TARGET_CALLER_POLICIES,
-        consumers_use_private_api=True,
-        consumers_use_same_database=True,
-        paper_ui_direct_writes_disabled=True,
-        telegram_direct_writes_disabled=True,
-        operator_cli_rollback_only=True,
-    )
-
-
-def _digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns
-
-
-def test_complete_paper_readiness_passes_without_mutating_evidence(
-    tmp_path, private_write_readiness_evidence_factory
-):
-    evidence = _evidence(tmp_path, private_write_readiness_evidence_factory)
-    private = evidence.private_write_evidence
-    backup = private.backup_manifest_path.parent / "paper.db"
-    paths = (private.database_path, private.backup_manifest_path, backup)
-    before = {path: _digest(path) for path in paths}
-
-    report = require_paper_write_readiness(evidence, now=NOW)
-
-    assert report.ready is True
-    assert report.failed_codes == ()
-    assert len(report.checks) == 9
-    assert before == {path: _digest(path) for path in paths}
-
-
-def test_paper_readiness_requires_paper_name_and_domain_schema(
-    tmp_path, private_write_readiness_evidence_factory
-):
-    evidence = _evidence(tmp_path, private_write_readiness_evidence_factory)
-    wrong_name = evidence.private_write_evidence.database_path.with_name("assistant.db")
-    wrong_name.write_bytes(evidence.private_write_evidence.database_path.read_bytes())
-    wrong_name.chmod(0o600)
-    wrong = replace(
-        evidence,
-        private_write_evidence=replace(
-            evidence.private_write_evidence,
-            database_path=wrong_name,
-        ),
-    )
-    wrong_report = assess_paper_write_readiness(wrong, now=NOW)
-    assert "paper_database_scope" in wrong_report.failed_codes
-    assert "paper_schema_ready" in wrong_report.failed_codes
-
-    empty_db = (tmp_path / "empty" / "paper.db").resolve()
-    empty_private = private_write_readiness_evidence_factory(empty_db)
-    empty = replace(evidence, private_write_evidence=empty_private)
-    empty_report = assess_paper_write_readiness(empty, now=NOW)
-    assert "paper_schema_ready" in empty_report.failed_codes
-
-
-@pytest.mark.parametrize(
-    "field,code",
-    [
-        ("consumers_use_private_api", "consumers_use_private_api"),
-        ("consumers_use_same_database", "consumers_use_same_database"),
-        (
-            "paper_ui_direct_writes_disabled",
-            "paper_ui_direct_writes_disabled",
-        ),
-        (
-            "telegram_direct_writes_disabled",
-            "telegram_direct_writes_disabled",
-        ),
-        ("operator_cli_rollback_only", "operator_cli_rollback_only"),
-    ],
-)
-def test_each_paper_ownership_flag_fails_closed(
-    tmp_path, private_write_readiness_evidence_factory, field, code
-):
-    evidence = replace(
-        _evidence(tmp_path, private_write_readiness_evidence_factory),
-        **{field: False},
-    )
-    report = assess_paper_write_readiness(evidence, now=NOW)
-    assert code in report.failed_codes
-
-
-@pytest.mark.parametrize(
-    "policies",
-    [
-        PAPER_TARGET_CALLER_POLICIES[:-1],
-        PAPER_TARGET_CALLER_POLICIES + (PAPER_TARGET_CALLER_POLICIES[0],),
-        tuple(
-            replace(policy, operations=("paper.buy", "paper.sell"))
-            if policy.caller == "telegram-intraday"
-            else policy
-            for policy in PAPER_TARGET_CALLER_POLICIES
-        ),
-        tuple(
-            replace(policy, approval_mode=PAPER_POLICY_APPROVAL_MODE)
-            if policy.caller == "paper-ui"
-            else policy
-            for policy in PAPER_TARGET_CALLER_POLICIES
-        ),
-        PAPER_TARGET_CALLER_POLICIES
-        + (
-            PaperCallerPolicy(
-                caller="unknown",
-                operations=("paper.buy",),
-                approval_mode="explicit-user",
-            ),
-        ),
-    ],
-)
-def test_caller_policy_matrix_is_exact(
-    tmp_path, private_write_readiness_evidence_factory, policies
-):
-    evidence = replace(
-        _evidence(tmp_path, private_write_readiness_evidence_factory),
-        caller_policies=policies,
-    )
-    report = assess_paper_write_readiness(evidence, now=NOW)
-    assert "caller_policy_matrix_fixed" in report.failed_codes
-
-
-def test_private_readiness_failure_is_namespaced(
-    tmp_path, private_write_readiness_evidence_factory
-):
-    evidence = _evidence(tmp_path, private_write_readiness_evidence_factory)
-    changed = replace(
-        evidence,
-        private_write_evidence=replace(
-            evidence.private_write_evidence,
-            consumer_executor_enabled=False,
-        ),
-    )
-    report = assess_paper_write_readiness(changed, now=NOW)
-    assert "private:consumer_executor_enabled" in report.failed_codes
-
-
-def test_paper_readiness_error_contains_codes_not_paths(
-    tmp_path, private_write_readiness_evidence_factory
-):
-    evidence = replace(
-        _evidence(tmp_path, private_write_readiness_evidence_factory),
-        telegram_direct_writes_disabled=False,
-    )
-    with pytest.raises(PaperWriteReadinessError) as error:
-        require_paper_write_readiness(evidence, now=NOW)
-
-    assert error.value.failed_codes == ("telegram_direct_writes_disabled",)
-    assert str(tmp_path) not in str(error.value)
-
-
-def test_paper_readiness_rejects_invalid_evidence_types(
-    tmp_path, private_write_readiness_evidence_factory
-):
-    evidence = _evidence(tmp_path, private_write_readiness_evidence_factory)
-    with pytest.raises(TypeError, match="flags must be bool"):
-        replace(evidence, consumers_use_private_api=1)
-    with pytest.raises(TypeError, match="PaperCallerPolicy"):
-        replace(evidence, caller_policies=("paper-ui",))
-    with pytest.raises(TypeError, match="operations"):
-        PaperCallerPolicy("paper-ui", ["paper.buy"], "explicit-user")
+    database.chmod(0o600)
+    for sidecar in database.parent.glob("paper.db-*"):
+        sidecar.chmod(0o600)
+    assert assess_private_database(
+        database,
+        required_tables=PAPER_REQUIRED_TABLES,
+        non_empty_tables=PAPER_NON_EMPTY_TABLES,
+    ) == ()

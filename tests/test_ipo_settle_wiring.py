@@ -77,7 +77,9 @@ def test_the_alert_says_the_return_is_allocation_independent():
 
 # ─── 화면 배선 (탭 B 측정 기준) ──────────────────────
 
-UI = (SCRIPTS / "paper_ui.py").read_text(encoding="utf-8")
+from _paper_ui_source import ui_source  # noqa: E402 — 화면은 paper_ui_static/으로 나왔다(2026-11-12)
+
+UI = ui_source()
 
 
 def test_the_strategy_endpoint_exists():

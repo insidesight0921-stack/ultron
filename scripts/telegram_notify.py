@@ -24,7 +24,6 @@ import urllib.request
 from typing import Iterable, Optional
 
 import env_config
-from env_config import default_env_path, parse_env_file  # 재수출(기존 호출부 유지)
 
 log = logging.getLogger("telegram_notify")
 

@@ -2,6 +2,8 @@
 
 > **운영 전환 완료 (2026-08-26)**: 승인된 순서대로 v2 bundle을 설치하고
 > Telegram→Private API 순서로 재시작했다. 이 문서의 cutover/rollback 순서는 계속 유효하다.
+>
+> **2026-11-12 — 도구 보관**: 이 문서가 말하는 candidate 생성·cutover dry-run·rollback 리허설·번들 재발급 도구는 `archive/private_write_migration/`으로 보관했다(되살리는 법은 그 README). 런타임은 더 이상 번들 지문·고정 백업 manifest·permit fingerprint 일치를 검사하지 않으므로, 아래의 "bundle/fingerprint 확인" 단계는 **기록으로만** 읽는다. 현행 기동 검사는 `docs/PRIVATE_API_CONTRACT.md` §7이다.
 
 ## 현재 기준선
 
@@ -50,7 +52,7 @@
 
 1. 사용자의 실제 운영 전환 승인
 2. 운영 DB 온라인 backup·메모리 복구 검증
-3. fresh clone rollback rehearsal 재실행
+3. fresh clone rollback rehearsal 재실행 (도구는 보관됨 — 문서 머리의 2026-11-12 안내 참고)
 4. 새 v2 candidate의 bundle/fingerprint와 600 권한 확인
 5. 기존 v1 bundle을 별도 600 파일로 보존하고 해시 기록
 6. Telegram/Private API PID와 일정·watchlist·version·notifier 기준선 기록

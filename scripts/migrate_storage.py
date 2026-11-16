@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -192,7 +193,7 @@ def build_plan(project: Path) -> dict:
 
 def _merge_assistant_database(schedule_db: Path, watchlist_db: Path, target: Path) -> dict:
     backup_database(schedule_db, target)
-    with sqlite3.connect(watchlist_db) as watch:
+    with closing(sqlite3.connect(watchlist_db)) as watch, watch:
         table_names = {
             row[0]
             for row in watch.execute(
@@ -216,7 +217,7 @@ def _merge_assistant_database(schedule_db: Path, watchlist_db: Path, target: Pat
 
     quoted_columns = ", ".join('"' + col.replace('"', '""') + '"' for col in columns)
     placeholders = ", ".join("?" for _ in columns)
-    with sqlite3.connect(target) as assistant:
+    with closing(sqlite3.connect(target)) as assistant, assistant:
         if assistant.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='watchlist'"
         ).fetchone():
@@ -232,10 +233,10 @@ def _merge_assistant_database(schedule_db: Path, watchlist_db: Path, target: Pat
         assistant.commit()
 
     verification = verify_database(target)
-    with sqlite3.connect(schedule_db) as schedule:
+    with closing(sqlite3.connect(schedule_db)) as schedule, schedule:
         schedule_signature = database_signature(schedule)
         schedule_counts = schedule_signature["table_counts"]
-    with sqlite3.connect(watchlist_db) as watch:
+    with closing(sqlite3.connect(watchlist_db)) as watch, watch:
         watch_count = watch.execute("SELECT COUNT(*) FROM watchlist").fetchone()[0]
     target_counts = verification["table_counts"]
     for table, count in schedule_counts.items():

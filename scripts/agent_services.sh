@@ -717,16 +717,26 @@ wait_for_data_api() {
     return 1
 }
 
+# 대기 한도는 30초다(2026-11-12, 이전 5초). 8091은 기동할 때 쓰기 활성화 검사
+# (DB 권한·quick_check)와 백업 신선도 확인을 마친 뒤에야 포트를 연다 — 재부팅 직후처럼 디스크 캐시가
+# 비어 있으면 5초를 넘겼고, 그때마다 멀쩡히 뜨는 중인 서비스에 "실패"를 찍었다.
+# 준비되면 즉시 빠져나오므로 평소에는 기다리지 않는다.
+#
+# 실패했을 때 **무슨 일이 이어지는지는 호출한 쪽이 말한다.** 예전에는 여기서
+# "Private 소비자는 시작하지 않음"이라고 찍고, cmd_start는 `|| true`로 Telegram·Paper를
+# 그대로 올렸다 — 화면에 찍힌 말과 실제 동작이 반대였다.
+PRIVATE_API_WAIT_ATTEMPTS=300
+
 wait_for_private_data_api() {
     local attempt
-    for ((attempt = 1; attempt <= 50; attempt++)); do
+    for ((attempt = 1; attempt <= PRIVATE_API_WAIT_ATTEMPTS; attempt++)); do
         if /usr/bin/curl --fail --silent --max-time 1 "http://127.0.0.1:8091/health" >/dev/null 2>&1; then
             echo "  ✅ Private API 준비 완료: http://127.0.0.1:8091"
             return 0
         fi
         sleep 0.1
     done
-    echo "  ❌ Private API 준비 확인 실패 — Private 소비자는 시작하지 않음"
+    echo "  ❌ Private API 준비 확인 실패 ($((PRIVATE_API_WAIT_ATTEMPTS / 10))초 대기) — 로그: $LOG_PRIVATE_DATA_API_ERR"
     return 1
 }
 
@@ -859,7 +869,13 @@ cmd_start() {
     fi
     if [ -f "$PLIST_PRIVATE_DATA_API" ]; then
         launchctl load "$PLIST_PRIVATE_DATA_API"
-        wait_for_private_data_api || true
+        if ! wait_for_private_data_api; then
+            # 소비자를 **일부러** 그대로 올린다. Telegram 봇 안에서 장중 손절·익절
+            # 모니터가 돌기 때문에, 8091이 늦다고 봇을 안 띄우면 더 큰 위험을 만든다
+            # (2026-08-28 "쓰기만 잠그고 기동" 결정과 같은 이유).
+            echo "  ⚠️  Telegram·Paper는 그대로 시작합니다 (장중 손절 모니터를 멈추지 않기 위해)."
+            echo "     8091이 뜰 때까지 Private API 쓰기는 실패하고, 읽기는 소비자별 직접 DB fallback을 탑니다."
+        fi
     fi
     launchctl load "$PLIST_WATCH"
     if [ -f "$PLIST_TG" ]; then
@@ -1000,12 +1016,10 @@ cmd_status() {
     if [ -f "$PLIST_PRIVATE_DATA_API" ]; then
         echo "📍 Private API: http://127.0.0.1:8091 (Bearer 인증 필요)"
     fi
-    if command -v tailscale >/dev/null 2>&1; then
-        TS_IP=$(tailscale ip -4 2>/dev/null | head -1 || true)
-        if [ -n "$TS_IP" ]; then
-            echo "📍 Tailscale: http://${TS_IP}:8080"
-        fi
-    fi
+    # Tailscale 주소는 안내하지 않는다. 8080·8090·8091 모두 127.0.0.1에만 바인딩하므로
+    # `http://<tailscale-ip>:8080`은 열리지 않는다 — 2026-11-12까지 그 주소를 찍고 있었다.
+    # 원격에서 보려면 SSH 터널(`ssh -L 8080:127.0.0.1:8080 <이 Mac>`)을 쓴다.
+    echo "📍 원격 접속: 모든 서비스가 loopback 전용 — Tailscale IP로는 열리지 않음(SSH 터널 사용)"
     echo "📍 로그:   $LOG_DIR/"
 }
 

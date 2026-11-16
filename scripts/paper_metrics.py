@@ -64,6 +64,7 @@ def compute_performance_stats(
 
         buy_queues: dict[str, deque] = defaultdict(deque)
         completed: list[dict[str, float]] = []
+        excluded: list[float] = []      # 품질 규칙으로 뺀 라운드트립의 손익
         for trade in slot_trades:
             ticker = trade["ticker"]
             quantity = int(trade["quantity"])
@@ -99,17 +100,22 @@ def compute_performance_stats(
                         queued_at,
                     )
             if matched_quantity > 0:
-                if is_excluded(slot_name, ticker, buy_at):
-                    continue          # 가격 오류로 만들어진 손익은 성과에 넣지 않는다
                 sell_revenue = (
                     matched_quantity * price - fees * (matched_quantity / quantity)
                 )
+                if is_excluded(slot_name, ticker, buy_at):
+                    # 가격 오류로 만들어진 손익은 성과에 넣지 않는다. 다만 **얼마를
+                    # 뺐는지는 남긴다** — 이 돈은 원장의 현금에서는 실제로 움직였으므로,
+                    # 말하지 않으면 「실현 + 평가 ≠ 총자산 − 시드」의 이유가 화면에 없다.
+                    excluded.append(sell_revenue - buy_cost)
+                    continue
                 completed.append(
                     {"pnl": sell_revenue - buy_cost, "buy_cost": buy_cost}
                 )
 
         n_closed = len(completed)
         open_info = open_map[slot_id]
+        excluded_pnl = round(sum(excluded))
         if n_closed == 0:
             results.append(
                 {
@@ -124,6 +130,10 @@ def compute_performance_stats(
                     "trade_sharpe": None,
                     "n_open_positions": int(open_info["n"]),
                     "open_cost": round(float(open_info["open_cost"])),
+                    "seed_trusted": alloc_ok,
+                    "excluded_n": len(excluded),
+                    "excluded_pnl": excluded_pnl,
+                    "raw_total_pnl": excluded_pnl,
                 }
             )
             continue
@@ -182,6 +192,11 @@ def compute_performance_stats(
                 # 분모(시드)를 믿을 수 있는지. 어긋났으면 total_return_pct가
                 # 실제와 다르다 — 조용히 내보내면 그 값을 믿게 된다.
                 "seed_trusted": alloc_ok,
+                # 품질 규칙으로 뺀 라운드트립 — 건수와 손익, 그리고 빼지 않았을 때의
+                # 실현손익. `total_pnl`은 필터 적용값이다.
+                "excluded_n": len(excluded),
+                "excluded_pnl": excluded_pnl,
+                "raw_total_pnl": round(total_pnl) + excluded_pnl,
             }
         )
     return results

@@ -7,10 +7,7 @@ v3.8 운용·UX 묶음 테스트.
 - 라우터 시스템 프롬프트의 4단계 트리거 알고리즘 포함 여부
 """
 from __future__ import annotations
-from pathlib import Path
-import json
 
-import pytest
 
 import inbox_bot as ib
 import knowledge_bot as kb

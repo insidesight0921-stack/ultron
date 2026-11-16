@@ -84,3 +84,40 @@ def test_ops_probe_runs_every_15_minutes_and_is_managed():
     # lsof는 /usr/sbin에 있다 — PATH에 없으면 포트 검사가 조용히 빠진다
     probe_plist = SCRIPT[SCRIPT.index("write_plist_ops_probe()"):SCRIPT.index("write_plist_paper_monthly()")]
     assert "/usr/sbin" in probe_plist
+
+
+# ─── 화면에 찍는 말이 실제 동작과 같아야 한다 (2026-11-12) ────────────
+
+
+def test_private_api_wait_failure_does_not_claim_consumers_are_skipped():
+    """예전 문구는 "Private 소비자는 시작하지 않음"이었는데 실제로는 시작했다."""
+    printed = [line for line in SCRIPT.splitlines() if line.lstrip().startswith("echo ")]
+    assert not any("소비자는 시작하지 않음" in line for line in printed)
+    start = SCRIPT.index("cmd_start()")
+    body = SCRIPT[start:SCRIPT.index("cmd_stop()", start)]
+    failed = body.index("if ! wait_for_private_data_api; then")
+    said = body.index("Telegram·Paper는 그대로 시작합니다")
+    telegram_load = body.index('launchctl load "$PLIST_TG"')
+    paper_load = body.index('launchctl load "$PLIST_PAPER"')
+    # 말한 대로 한다: 실패를 알린 뒤에도 소비자를 올린다
+    assert failed < said < telegram_load < paper_load
+    assert "wait_for_private_data_api || true" not in SCRIPT
+
+
+def test_private_api_wait_covers_a_cold_start():
+    """5초(50회)는 재부팅 직후 기동보다 짧아 멀쩡한 서비스에 실패를 찍었다."""
+    assert "PRIVATE_API_WAIT_ATTEMPTS=300" in SCRIPT
+    begin = SCRIPT.index("wait_for_private_data_api() {")
+    block = SCRIPT[begin:SCRIPT.index("\n}\n", begin)]
+    assert "attempt <= PRIVATE_API_WAIT_ATTEMPTS" in block
+    assert "sleep 0.1" in block
+
+
+def test_status_does_not_advertise_an_unreachable_tailscale_url():
+    """모든 서비스가 127.0.0.1 바인딩이라 Tailscale IP URL은 열리지 않는다."""
+    assert "http://${TS_IP}" not in SCRIPT
+    assert "tailscale ip" not in SCRIPT
+    for plist in ("write_plist_paper()", "write_plist_private_data_api()"):
+        begin = SCRIPT.index(plist)
+        block = SCRIPT[begin:SCRIPT.index("\nEOF", begin)]
+        assert "<string>127.0.0.1</string>" in block

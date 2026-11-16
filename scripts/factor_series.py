@@ -340,19 +340,61 @@ def quarantine(path: Path, name: str, *, note: str = "") -> dict:
     return data
 
 
+def is_calendar_day(bas_dd: str) -> bool:
+    """실제로 있는 날짜인가(순수). `20100231` 같은 후보를 부르지 않으려고."""
+    from datetime import datetime
+    try:
+        datetime.strptime(bas_dd, "%Y%m%d")
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def month_is_over(year: int, month: int, today: str) -> bool:
+    """그 달이 **끝났는가**(순수). today는 YYYYMMDD.
+
+    끝나지 않은 달을 받으면 그날까지의 종가가 「월말 종가」로 저장되고,
+    「이미 있는 달은 건너뛴다」가 그것을 영구히 굳힌다.
+    """
+    return f"{year:04d}{month:02d}" < str(today)[:6]
+
+
 def collect(fetch_day, names: list[str], months: list[tuple[int, int]],
             *, path: Optional[Path] = None, have: Optional[dict] = None,
-            save_every: int = 12, on_progress=None) -> dict:
-    """월말 종가를 모은다. 이미 있는 달은 **부르지 않는다**(이어 받기)."""
+            save_every: int = 12, on_progress=None,
+            today: Optional[str] = None) -> dict:
+    """월말 종가를 모은다. 이미 있는 달은 **부르지 않는다**(이어 받기).
+
+    `fetch_day(bas_dd)`의 약속(2026-11-12):
+      list(빈 목록 포함)  그 날의 응답. 빈 목록은 휴장일·없는 날 — 하루 앞으로 물러난다.
+      None               **조회 실패**(네트워크·HTTP 오류). 물러나지 않고 그 달을 비워 둔다.
+
+    예전에는 실패도 빈 목록이었다. 월말(31·30일) 조회가 일시 오류로 비면 29일
+    종가가 「월말 종가」로 저장됐고, 다음 실행은 그 달을 「이미 있음」으로 건너뛰어
+    **틀린 값이 영구히 남았다** — 그럴듯한 숫자라 눈에 띄지도 않는다. 실패한 달은
+    `__errors__`로, 아직 안 끝난 달은 `__unfinished__`로 돌려준다(다음 실행이 다시 받는다).
+    """
+    from datetime import date as _date
+    today = today or _date.today().strftime("%Y%m%d")
     have = {n: dict((have or {}).get(n, {})) for n in names}
     ambiguous: dict = {}
+    errors: dict = {}
+    unfinished: list = []
     done = 0
     for year, month in months:
         key = f"{year:04d}-{month:02d}"
         if all(key in have[n] for n in names):
             continue
+        if not month_is_over(year, month, today):
+            unfinished.append(key)
+            continue
         for bas in month_end_candidates(year, month):
+            if not is_calendar_day(bas):
+                continue
             rows = fetch_day(bas)
+            if rows is None:
+                errors[key] = bas     # **물러나지 않는다.** 더 이른 날은 월말이 아니다
+                break
             if not rows:
                 continue
             for name in names:
@@ -373,6 +415,10 @@ def collect(fetch_day, names: list[str], months: list[tuple[int, int]],
         save_cache(path, have)
     if ambiguous:
         have["__ambiguous__"] = ambiguous   # 호출자가 반드시 보게 한다
+    if errors:
+        have["__errors__"] = errors         # 조회 실패로 비워 둔 달 → 다시 돌리면 받는다
+    if unfinished:
+        have["__unfinished__"] = unfinished
     return have
 
 
@@ -464,9 +510,11 @@ def _cli() -> int:
                 print(f"    필드: {item['fields']}")
         return 0
 
-    def fetch_day(bas_dd: str) -> list:
+    def fetch_day(bas_dd: str) -> Optional[list]:
+        # 실패는 None이다(빈 목록이 아니다) — 휴장일과 구분해야 collect가 더 이른
+        # 날의 종가를 월말 종가로 저장하지 않는다.
         payload = k.fetch(p, bas_dd)
-        return [] if payload.get("error") else k.rows_of(payload)
+        return None if payload.get("error") else k.rows_of(payload)
 
     def progress(month, counts):
         if month.endswith("-12") or month.endswith("-06"):
@@ -481,6 +529,13 @@ def _cli() -> int:
             print(f"  · {name}: {len(got)}개월 ({min(got)} ~ {max(got)})")
         else:
             print(f"  · {name}: 0개월 — 이름이 맞는지, 서비스가 맞는지 확인하세요")
+    failed = series.pop("__errors__", None)
+    if failed:
+        print(f"\n  ⚠️ 조회 실패로 **비워 둔** 달 {len(failed)}개 "
+              f"({min(failed)} ~ {max(failed)}) — 다시 실행하면 그 달만 받습니다.")
+    pending = series.pop("__unfinished__", None)
+    if pending:
+        print(f"\n  ℹ️ 아직 끝나지 않아 받지 않은 달: {', '.join(pending)}")
     flagged = series.pop("__ambiguous__", None)
     if flagged:
         print("\n  ⚠️ 같은 이름의 행이 둘 이상이라 **집지 않은** 달:")

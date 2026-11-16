@@ -1,6 +1,8 @@
 # 일정 쓰기 전환 readiness / dry-run
 
 > 상태: **운영 전환 완료**. 아래 readiness와 순서는 전환 근거 및 rollback 계약으로 보존한다.
+>
+> **2026-11-12 — 도구 보관**: 이 문서가 말하는 candidate 생성·cutover dry-run·rollback 리허설·번들 재발급 도구는 `archive/private_write_migration/`으로 보관했다(되살리는 법은 그 README). 런타임은 더 이상 번들 지문·고정 백업 manifest·permit fingerprint 일치를 검사하지 않으므로, 아래의 "bundle/fingerprint 확인" 단계는 **기록으로만** 읽는다. 현행 기동 검사는 `docs/PRIVATE_API_CONTRACT.md` §7이다.
 
 ## 쓰기 소유권
 

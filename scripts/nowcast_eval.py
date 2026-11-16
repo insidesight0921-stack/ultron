@@ -652,7 +652,6 @@ def risk_by_state(predictions: list[tuple], dates: list[str], closes: list[float
     85일) 20일 창도 겹친다 — 날을 하나씩 섞으면 그 연속성이 깨져 귀무가 너무
     좁아진다. 상태열을 통째로 k칸 밀면 연속성은 남고 결과와의 정렬만 깨진다.
     """
-    import random
 
     idx = {d: i for i, d in enumerate(dates)}
     states, vols, mdds = [], [], []

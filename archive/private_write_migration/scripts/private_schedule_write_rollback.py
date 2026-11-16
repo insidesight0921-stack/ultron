@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -60,7 +61,7 @@ class ScheduleWriteRollbackReport:
 def _notifier_rehearsal(db_path: Path, event_id: int, original_when: str) -> tuple[bool, bool]:
     pre_marked = schedule_bot.mark_pre_notified(event_id, 30, db_path=db_path)
     main_marked = schedule_bot.mark_notified(event_id, db_path=db_path)
-    with sqlite3.connect(db_path) as con:
+    with closing(sqlite3.connect(db_path)) as con, con:
         event_flags = con.execute(
             "SELECT notified FROM events WHERE id=?", (event_id,)
         ).fetchone()
@@ -79,7 +80,7 @@ def _notifier_rehearsal(db_path: Path, event_id: int, original_when: str) -> tup
     )
 
     next_when = schedule_bot.advance_recurring(event_id, db_path=db_path)
-    with sqlite3.connect(db_path) as con:
+    with closing(sqlite3.connect(db_path)) as con, con:
         advanced = con.execute(
             "SELECT when_at,notified,pre_notified FROM events WHERE id=?",
             (event_id,),

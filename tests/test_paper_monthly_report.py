@@ -61,6 +61,42 @@ def test_slice_of_an_empty_month_is_safe():
     assert c["n_days"] == 0 and c["coverage"] is None
 
 
+def test_the_month_is_measured_from_the_previous_close():
+    """**2026-11-12.** 그 달 첫 거래일 종가가 기준이라 매달 첫날 손익이 빠졌다.
+
+    7/31 100 → 8/3 101 → 8/31 105. 8월 수익률은 +5%이지 +3.96%(101→105)가 아니다.
+    """
+    sliced = mr.slice_curve(_curve(), date(2026, 8, 1), date(2026, 8, 31))
+    assert sliced["base"]["date"] == "20260731"
+    assert [d["date"] for d in sliced["days"]] == ["20260803", "20260831"]
+
+    bench = {"20260731": 2500.0, "20260803": 2500.0, "20260831": 2500.0}
+    m = mr.evaluate_month(sliced, bench)
+
+    assert m["port_return"] == 5.0
+    assert m["based_on_prev_close"] is True
+    assert m["n_days"] == 2 and m["start"] == "20260803"     # 기준점은 거래일이 아니다
+
+
+def test_monthly_returns_chain_to_the_cumulative_return():
+    """월간 수익률을 이어 붙이면 누적과 맞아야 한다."""
+    curve = _curve()
+    bench = {d["date"]: 2500.0 for d in curve["days"]}
+    aug = mr.evaluate_month(
+        mr.slice_curve(curve, date(2026, 8, 1), date(2026, 8, 31)), bench)
+    sep = mr.evaluate_month(
+        mr.slice_curve(curve, date(2026, 9, 1), date(2026, 9, 30)), bench)
+    chained = (1 + aug["port_return"] / 100) * (1 + sep["port_return"] / 100) - 1
+    assert round(chained * 100, 2) == 6.0                     # 100 → 106
+
+
+def test_the_first_month_without_a_base_says_so():
+    sliced = mr.slice_curve(_curve(), date(2026, 7, 1), date(2026, 7, 31))
+    assert sliced["base"] is None
+    m = mr.evaluate_month(sliced, {"20260731": 2500.0})
+    assert m["based_on_prev_close"] is False
+
+
 # ─── 집계 ────────────────────────────────────────────
 
 

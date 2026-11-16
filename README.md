@@ -7,7 +7,7 @@ Gemma 4 (26B MoE 라우터 · 31B Dense 답변) on Apple Silicon · Telegram 인
 
 > ⚠️ 이 시스템은 매매 신호를 **제안**할 뿐 실주문을 하지 않습니다. 모든 수치·전략은 개인 검증용이며 투자 권유가 아닙니다.
 
-**기간** 2026-04 ~ 진행 중 · **규모** Python 약 9만 줄, 스크립트 130개, 테스트 파일 140개 · **1인 개발**
+**기간** 2026-04 ~ 진행 중 · **규모** 약 10만 줄(Python + 화면 JS), 스크립트 137개, 테스트 파일 161개 · **1인 개발**
 
 ---
 
@@ -41,6 +41,10 @@ Telegram (user_id 화이트리스트)
        └─ agent_bot       위 도구를 ReAct 루프로 연쇄 호출하는 다단계 오케스트레이터
 
 Paper Trading (paper_db · paper_ui :8080)   슬롯 분리 모델(콴텍/키움/IPO/마이퀀트) 가상 매매 · 자산곡선 · 손익 통계
+  rebalance_exec     키움 주간·콴텍 월간 승인 실행의 공용 흐름(청산 → 예산 → 관문 → 체결가 확정 → 기록)
+  paper_ui_static/   화면(HTML·CSS·JS). paper_ui.py는 API와 요청 출처 검사(Host·Origin·토큰)만 가진다
+  ledger_invariants  원장이 스스로와 맞는지 재는 검사(ops_probe가 주기적으로 부른다)
+데이터 수집  fetch_guard(시간 제한·재시도·상태 구분) · series_cache(신선도 계약 · 줄어드는 쓰기 거부)
 Backtests (entry/exit/weight_rule_backtest · phase_history · phase_factor_eval)
 
 데이터 경계
@@ -73,6 +77,7 @@ Backtests (entry/exit/weight_rule_backtest · phase_history · phase_factor_eval
 - **슬롯 비중 합계 110%.** 마이퀀트 슬롯(10%)이 기존 90% 위에 얹혔는데 아무도 합계를 안 봤다. 자산곡선이 시드 1억이 아닌 1.1억에서 시작했고, 초과수익 +2.09%p가 실제로는 **−0.12%p** — 전략 전환 판정이 뒤집혔다. 개별 값 검증(0~1 사이)은 전부 통과했기 때문에 놓쳤다. → `slot_allocation.py`가 합계를 자동 검증한다.
 - **같은 성격의 반복.** 샤프비율 √252 오연환산, 볼린저 밴드 하단을 확정가로 오인 — 셋 다 성적을 **유리하게** 틀리는 오류였다. 나쁘게 틀리면 눈에 띄어 금방 잡힌다.
 - **"목요일의 저주" 기각.** 목요일 매수 16건 승률 6%로 보였지만 전부 두 날의 일괄 매수였다. 요일이 아니라 "손절 후 30일 내 같은 종목 재진입"과 "Slowdown 국면 신규 진입"이 진짜 변수였다(`docs/엣지분석_2026-07-09.md`). 두 규칙은 EDGE_RULES로 등록해 전방 검증 중이다.
+- **검사 자체가 고장나 있었다.** 진입 조건을 "무작위 진입"과 비교하던 순열 검정이, 엣지가 전혀 없는 합성 시세에서도 58~67%의 확률로 유의(백분위 ≥95 또는 ≤5)를 냈다(정상은 약 10%). 기준선이 실제보다 자주 진입했고, 상태에 따라 켜지는 조건은 진입 수가 결과에 달려 있어 평균이 저절로 기울었다. 날짜 순서를 섞은 대리 시세에 같은 조건을 돌리는 방식으로 바꾸니 "보류"였던 신고가돌파는 백분위 100 → 70, 역추세는 100 → 8이 됐다. 음성 대조(무조건 진입)는 통과하고 있었다 — 시점을 고르지 않는 대조군은 시점을 고르는 검사의 결함을 못 잡는다(`entry_backtest.permuted_baselines`).
 - **표본이 작으면 크기 대신 부호만 본다.** 국면×팩터 효과 검정은 에피소드 18개로 최소 검출 차이가 월 5%p — 현실 효과(0.3~0.5%p)의 10배라 평균 차이는 잴 수 없다고 결론내고 부호 일치율만 본다(`phase_factor_eval.py`).
 
 ## 5. 실행 환경
@@ -83,7 +88,8 @@ Backtests (entry/exit/weight_rule_backtest · phase_history · phase_factor_eval
 
 ```bash
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt        # 하한만 지정. 운영과 같은 버전은 requirements.lock
+git config core.hooksPath githooks     # 밀기 전에 pytest + ruff (githooks/pre-push)
 cp .env.example .env            # 키 입력, 파일 모드 600
 python scripts/check_env.py     # 키·모델·경로 점검
 
@@ -101,7 +107,9 @@ bash scripts/agent_services.sh          # 8090/8091 launchd 등록 (상시 운�
 pytest            # 네트워크·LLM 없이 hermetic (monkeypatch)
 ```
 
-- 테스트 파일 140개. 외부 HTTP·LLM 호출은 모듈 함수로 분리해 monkeypatch로 가짜화하므로 키 없이 돈다.
+- 테스트 파일 161개(약 3,850건). 외부 HTTP·LLM 호출은 모듈 함수로 분리해 monkeypatch로 가짜화하므로 키 없이 돈다.
+- 테스트가 운영 상태 파일을 건드리면 세션이 실패한다(`tests/conftest.py`). `githooks/pre-push`가 그 종료 코드를 읽는다 — 읽는 곳이 없던 동안 테스트가 운영 로그에 가짜 행을 2주 넘게 쌓았다.
+- 운영 감시 `scripts/ops_probe.py`(15분마다)가 신선도·health·launchd와 함께 **원장 불변식**(슬롯 현금 = 시드 + 거래 합, 보유 = 거래 순합, 자산곡선 재생 현금 = DB 현금, 비중 합계 100%)을 잰다.
 - 페이퍼/Private DB는 테스트 전후 integrity가 변하지 않는 것을 감사 스크립트로 확인한다.
 - MCP: `scripts/smoke_shareable_mcp.py`(stdio 실측), `scripts/audit_shareable_mcp.py`(host 설정·allowlist·읽기 전용 annotation 감사).
 

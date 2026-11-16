@@ -31,6 +31,7 @@ import logging
 from typing import Optional
 
 import env_config
+import series_cache as sc
 
 log = logging.getLogger("proxy_indicators")
 
@@ -283,12 +284,11 @@ def _kospi_series(*, today: Optional[str] = None,
     말하게 한다). 그러면 기울기가 None이 되고 지표는 「미확보」로 뜬다.
     """
     try:
-        import json
-        import price_sanity as ps
-        files = sorted((ps._cache_root() / "indices").glob("market_index_KOSPI_*.json"))
-        if not files:
+        # 읽기는 `series_cache.load_latest` 한 곳(2026-11-12). 문턱만 여기 것을 쓴다 —
+        # 200일선 기울기는 느리게 움직여 계약표의 4일보다 넉넉한 7일을 유지한다.
+        payload = sc.load_latest("index_kospi")
+        if not payload:
             return [], None
-        payload = json.loads(files[-1].read_text(encoding="utf-8"))
         closes = list(payload["series"]["close"])
         as_of = str(payload["series"]["date"][-1])
         if kospi_cache_is_stale(as_of, today, stale_days):
@@ -316,14 +316,10 @@ def _vkospi_latest(*, today: Optional[str] = None,
     비중 규칙 입장에서 같은 처지다 — 둘 다 '지금'을 모른다.
     """
     try:
-        import json
         from datetime import date, datetime
-        import price_sanity as ps
-        files = sorted(
-            (ps._cache_root() / "indices").glob("market_index_VKOSPI_*.json"))
-        if not files:
+        payload = sc.load_latest("index_vkospi")
+        if not payload:
             return None, None
-        payload = json.loads(files[-1].read_text(encoding="utf-8"))
         series = payload.get("series") or {}
         closes = list(series.get("close") or [])
         dates = list(series.get("date") or [])
@@ -347,47 +343,65 @@ def _vkospi_latest(*, today: Optional[str] = None,
 
 
 # 환율 변화율을 재는 구간과, 캐시가 이만큼 낡으면 쓰지 않는 기준.
+# 기준은 계약표(`series_cache.CONTRACTS["fx"]`)가 원본이다.
 FX_CHANGE_DAYS = 20
-FX_STALE_DAYS = 7
+FX_STALE_DAYS = sc.CONTRACTS["fx"]["max_age_days"]
+FX_MAX_GAP_DAYS = 10     # 이보다 긴 날짜 구멍 너머로는 변화율을 재지 않는다
+FX_META = {"pair": "USD/KRW", "source": "ECOS 731Y001"}
 
 
-def _fx_series(*, refresh: bool = True) -> tuple[list[float], Optional[str]]:
+def contiguous_tail(dates: list[str], closes: list[float],
+                    max_gap_days: int = FX_MAX_GAP_DAYS
+                    ) -> tuple[list[str], list[float]]:
+    """끝에서부터 **날짜가 이어지는** 구간만(순수).
+
+    병합된 이력에는 구멍이 있을 수 있다(옛 502일 + 최근 3개월처럼). 구멍 너머의
+    값과 비교하면 「20일 변화율」이 몇 달치 변화가 된다 — 숫자는 멀쩡해 보인다.
+    """
+    if not dates or len(dates) != len(closes):
+        return list(dates), list(closes)
+    start = len(dates) - 1
+    while start > 0:
+        gap = sc.age_days(dates[start - 1], dates[start])
+        if gap is None or gap > max_gap_days:
+            break
+        start -= 1
+    return list(dates[start:]), list(closes[start:])
+
+
+def _fx_series(*, refresh: bool = True, today: Optional[str] = None
+               ) -> tuple[list[float], Optional[str]]:
     """원/달러 일간 종가 (오름차순, 기준일). 캐시 우선, 낡으면 ECOS로 갱신.
 
     **여기가 v3.64까지 비어 있던 자리다.** `_fetch_ecos_series_raw`가 월간만
     지원해 원/달러는 최신값 하나만 들어왔고, 그래서 `fx_change`가 상수 `None`
     이었다 — `fx_state`는 줄곧 `unknown`. 임계값이 안 걸린 게 아니라
     **계산 자체를 한 적이 없었다.**
+
+    2026-11-12 두 가지를 고쳤다.
+      ① 갱신할 때 3개월치를 **새 파일명으로** 썼다 — 읽는 쪽은 최신 파일 하나만
+         보므로 2026-09-01의 502일 이력이 그 뒤 열 번의 갱신에 가려졌다.
+         이제 `series_cache.merge_write`로 병합한다(가려진 이력도 되살아난다).
+      ② 새로 받은 자료의 마지막 날이 **여전히 낡았는지 다시 보지 않았다.**
+         상류(ECOS)가 멈추면 "방금 받았다"는 이유로 묵은 값이 현재 값이 됐다.
     """
-    import json
-    from datetime import date, datetime
-
-    import price_sanity as ps
-
-    root = ps._cache_root() / "fx"
     def _read() -> tuple[list[float], Optional[str]]:
-        files = sorted(root.glob("usdkrw_*.json"))
-        if not files:
+        payload = sc.load_latest("fx")
+        if not payload:
             return [], None
-        payload = json.loads(files[-1].read_text(encoding="utf-8"))
         series = payload.get("series") or {}
         closes = [float(c) for c in series.get("close") or []]
         dates = [str(d) for d in series.get("date") or []]
+        dates, closes = contiguous_tail(dates, closes)
         return closes, (dates[-1] if dates else None)
 
     def _stale(as_of: Optional[str]) -> bool:
-        if not as_of:
-            return True
-        try:
-            gap = (datetime.strptime(date.today().strftime("%Y%m%d"), "%Y%m%d")
-                   - datetime.strptime(as_of, "%Y%m%d")).days
-        except ValueError:
-            return True
-        return gap > FX_STALE_DAYS
+        gap = sc.age_days(as_of, today)
+        return gap is None or gap > FX_STALE_DAYS
 
     try:
         closes, as_of = _read()
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
         log.warning("원/달러 캐시 읽기 실패: %s", exc)
         closes, as_of = [], None
 
@@ -411,14 +425,14 @@ def _fx_series(*, refresh: bool = True) -> tuple[list[float], Optional[str]]:
         dates = [str(d) for d, _ in series]
         closes = [float(v) for _, v in series]
         try:
-            root.mkdir(parents=True, exist_ok=True)
-            (root / f"usdkrw_{dates[-1]}.json").write_text(
-                json.dumps({"pair": "USD/KRW", "source": "ECOS 731Y001",
-                            "as_of": dates[-1],
-                            "series": {"date": dates, "close": closes}},
-                           ensure_ascii=False), encoding="utf-8")
-        except OSError as exc:
+            sc.merge_write("fx", dates, closes, meta=FX_META)
+        except (OSError, ValueError) as exc:
             log.warning("원/달러 캐시 저장 실패(측정은 계속): %s", exc)
+        dates, closes = contiguous_tail(dates, closes)
+        if _stale(dates[-1]):
+            log.warning("원/달러를 새로 받았는데도 마지막이 %s — 상류가 멈췄다. "
+                        "변화율을 내지 않는다", dates[-1])
+            return [], dates[-1]
         return closes, dates[-1]
     except Exception as exc:  # noqa: BLE001
         log.warning("원/달러 일간 조회 실패 — 변화율 미확보: %s", exc)
@@ -466,18 +480,31 @@ def _finance_value(name: str) -> tuple[Optional[float], Optional[str]]:
         return None, None
 
 
+FOREIGN_NET_TIMEOUT_SEC = 30.0
+
+
 def _foreign_net(days: int = 5) -> tuple[Optional[float], Optional[str]]:
     """최근 N거래일 외국인 순매수 합계(억원). pykrx 필요."""
     try:
         from datetime import datetime, timedelta
 
-        from pykrx import stock
+        import fetch_guard
+
         end = datetime.now()
         start = end - timedelta(days=days * 3 + 10)
-        df = stock.get_market_trading_value_by_date(
-            start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), "KOSPI")
-        if df is None or len(df) == 0:
+
+        def _pull():
+            from pykrx import stock
+            return stock.get_market_trading_value_by_date(
+                start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), "KOSPI")
+
+        # pykrx에는 시간 제한이 없고 KRX 로그인 ID를 stdout에 찍는다 — 지켜서 부른다.
+        # 빈 응답(휴장·미로그인)과 예외·시간 초과가 로그에서 갈린다(2026-11-12).
+        got = fetch_guard.guarded_fetch("pykrx:foreign_net", _pull,
+                                        timeout=FOREIGN_NET_TIMEOUT_SEC, retries=0)
+        if not got.ok:
             return None, None
+        df = got.value
         col = next((c for c in ("외국인합계", "외국인") if c in df.columns), None)
         if col is None:
             return None, None
@@ -486,6 +513,24 @@ def _foreign_net(days: int = 5) -> tuple[Optional[float], Optional[str]]:
     except Exception as exc:  # noqa: BLE001
         log.warning("외국인 순매수 조회 실패: %s", exc)
         return None, None
+
+
+def current_or_unknown(value, as_of: Optional[str], dataset: str, *,
+                       today: Optional[str] = None) -> tuple[Optional[float], str]:
+    """(값 또는 None, 이유). **기준일이 계약보다 낡은 값은 현재 값이 아니다.**
+
+    VIX는 FRED의 「가장 최근 관측치」를, 외국인 순매수는 pykrx 응답의 마지막 5일을
+    그대로 썼다 — 상류가 멈추면 그 값이 몇 주 전 것이어도 `available=True`로
+    나우캐스팅에 들어갔다(2026-08-28 VIX 캐시, 2026-09-01 수급 캐시와 같은 실패가
+    실시간 경로에만 남아 있었다). 기준일은 그대로 남겨 화면이 언제 멈췄는지 말한다.
+    """
+    if value is None:
+        return None, ""
+    verdict = sc.freshness({"last_obs": as_of}, dataset, today, min_rows=0)
+    if verdict["ok"]:
+        return value, ""
+    log.warning("%s 값의 %s — 현재 값으로 쓰지 않는다", dataset, verdict["reason"])
+    return None, f"{verdict['reason']} — 낡아 쓰지 않음"
 
 
 REQUIRED_ENV = ("ECOS_API_KEY", "FRED_API_KEY", "KRX_ID", "KRX_PW")
@@ -517,6 +562,7 @@ def snapshot() -> dict:
     slope = ma_slope_pct(closes)
 
     fx, fx_as_of = _finance_value("USD/KRW")
+    fx, fx_stale = current_or_unknown(fx, fx_as_of, "fx")
     # v3.64: 일간 계열이 열려 변화율을 실제로 낸다(그전까지 상수 None이었다).
     fx_closes, fx_series_as_of = _fx_series()
     fx_change = fx_change_pct(fx_closes)
@@ -528,7 +574,9 @@ def snapshot() -> dict:
         fx, fx_as_of = fx_closes[-1], fx_series_as_of
 
     vix, vix_as_of = _finance_value("VIX")
+    vix, vix_stale = current_or_unknown(vix, vix_as_of, "vix")
     flow, flow_as_of = _foreign_net()
+    flow, flow_stale = current_or_unknown(flow, flow_as_of, "flow")
     # 캐시만 읽는다(네트워크 없음). 5일 넘게 낡으면 None으로 온다.
     vkospi, vk_as_of = _vkospi_latest()
 
@@ -539,10 +587,11 @@ def snapshot() -> dict:
                         (f"캐시가 {kospi_as_of}에 멈춤 — {KOSPI_STALE_DAYS}일 넘게 낡아 쓰지 않음"
                          if kospi_as_of else "캐시 없음"))),
         indicator("외국인 순매수(5일)", flow, flow_state(flow), unit="억원",
-                  as_of=flow_as_of, source="pykrx"),
+                  as_of=flow_as_of, source="pykrx", note=flow_stale),
         indicator("원/달러 환율", fx, fx_state(fx_change), unit="원",
                   as_of=fx_as_of, source="ECOS",
-                  note=f"{FX_CHANGE_DAYS}일 변화 "
+                  note=(f"{fx_stale} · " if fx_stale and fx is None else "")
+                       + f"{FX_CHANGE_DAYS}일 변화 "
                        + ("미확보" if fx_change is None else f"{fx_change:+.2f}%")
                        + " · **후행 지표**(같은 날 −0.378 / 다음 날 +0.029, "
                          "2026-09-01) — 기록은 하되 예측 검정 대상은 아니다"),
@@ -554,7 +603,8 @@ def snapshot() -> dict:
         # VKOSPI를 대신하는 것과 다른 주장이다.
         indicator("VIX", vix, vix_state(vix), unit="pt",
                   as_of=vix_as_of, source="FRED",
-                  note="미국 변동성. VKOSPI와 무관(kappa +0.018, 2026-09-01 실측)"),
+                  note=(vix_stale or
+                        "미국 변동성. VKOSPI와 무관(kappa +0.018, 2026-09-01 실측)")),
         # v3.64 — 대용이 아니라 **진짜 VKOSPI**. KRX OPEN API 개통(2026-09-01)으로
         # 수집이 가능해졌다. VIX를 빼지 않는다 — 대용이 얼마나 대용이었는지는
         # 둘을 나란히 쌓아야 나중에 잴 수 있다.

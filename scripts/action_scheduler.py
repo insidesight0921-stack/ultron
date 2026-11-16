@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -38,6 +38,10 @@ ACTION_LABELS = {
 }
 
 WEEKDAY_KO = ["월", "화", "수", "목", "금", "토", "일"]
+
+# 지정 시각을 놓쳤을 때 뒤늦게라도 실행하는 한도(분). 이보다 늦으면 그날은 건너뛴다 —
+# 아침 뉴스를 한밤에 보내는 것은 실행이 아니라 소음이다.
+CATCHUP_MINUTES = 180
 
 
 @dataclass
@@ -144,20 +148,56 @@ def format_list(path: Path = None) -> str:
 # ─── 발화 판정 (순수) ────────────────────────────────
 
 
+def parse_hhmm(value) -> Optional[int]:
+    """"HH:MM" → 자정부터의 분. 형식이 틀리거나 범위 밖(25:00 등)이면 None."""
+    try:
+        hh, mm = str(value).split(":")
+        hour, minute = int(hh), int(mm)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
 def is_due(sched: ActionSchedule, now: datetime) -> bool:
-    """now 시점에 이 스케줄을 실행해야 하는가 (멱등: 같은 날 1회)."""
+    """now 시점에 이 스케줄을 실행해야 하는가 (멱등: 같은 날 1회, catch-up 포함).
+
+    예전에는 `now`의 분이 지정 시각과 **정확히 같을 때만** 발화했다. 디스패처 틱이
+    한 번이라도 밀리면(앞 작업이 60초를 넘김, 이벤트 루프 정지, 절전) 그날 실행이
+    통째로 사라졌다 — `monthly_rebalance_due`에서 고친 것과 같은 버그다.
+
+    지금은 지정 시각 **이후** `CATCHUP_MINUTES` 안이고 오늘 아직 안 돌았으면 발화한다.
+    등록 시각이 오늘의 지정 시각보다 늦으면 첫 실행은 내일이다("8시 뉴스"를 14시에
+    등록했다고 바로 보내지 않는다).
+    """
     if not sched.enabled:
         return False
     today = now.strftime("%Y-%m-%d")
     if sched.until and today > sched.until:
         return False
-    if now.strftime("%H:%M") != sched.time:
+    target = parse_hhmm(sched.time)
+    if target is None:
+        return False
+    late = now.hour * 60 + now.minute - target
+    if not (0 <= late <= CATCHUP_MINUTES):
         return False
     if sched.freq == "weekly" and sched.weekday is not None and now.weekday() != sched.weekday:
         return False
     if sched.last_fired == today:
         return False
+    if late > 0 and _created_after_target_today(sched, today, target):
+        return False
     return True
+
+
+def _created_after_target_today(sched: ActionSchedule, today: str, target: int) -> bool:
+    """오늘, 지정 시각이 지난 뒤에 등록된 스케줄인가."""
+    created = str(sched.created or "")
+    if not created.startswith(today):
+        return False
+    created_min = parse_hhmm(created[len(today):].strip()[:5])
+    return created_min is not None and created_min > target
 
 
 def monthly_rebalance_due(now: datetime, already_pushed: bool,

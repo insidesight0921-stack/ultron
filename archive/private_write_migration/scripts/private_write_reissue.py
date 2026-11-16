@@ -281,7 +281,7 @@ def reissue(*, do_backup: bool, adopt_code_policies: bool = False) -> int:
           f"({'?' if age is None else f'{age.total_seconds()/3600:.1f}시간 전'})")
     if age is not None and age > DEFAULT_MAX_BACKUP_AGE:
         raise ReissueError(
-            f"가장 최근 백업도 한도를 넘었다 — --backup 으로 새로 뜨고 다시 실행")
+            "가장 최근 백업도 한도를 넘었다 — --backup 으로 새로 뜨고 다시 실행")
 
     added, removed = policy_diff(payload)
     if adopt_code_policies:

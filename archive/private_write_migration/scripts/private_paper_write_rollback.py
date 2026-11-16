@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -58,7 +59,7 @@ class PaperWriteRollbackReport:
 
 def _rehearsal_scope(db_path: Path) -> tuple[int, str, str, float]:
     try:
-        with sqlite3.connect(db_path) as connection:
+        with closing(sqlite3.connect(db_path)) as connection, connection:
             slot = connection.execute(
                 "SELECT id,current_capital FROM slots "
                 "WHERE current_capital>=1000 ORDER BY id LIMIT 1"
@@ -118,7 +119,7 @@ def _apply_api_trade(
 
 
 def _trade_sides(db_path: Path, slot_id: int, ticker: str) -> tuple[str, ...]:
-    with sqlite3.connect(db_path) as connection:
+    with closing(sqlite3.connect(db_path)) as connection, connection:
         rows = connection.execute(
             "SELECT side FROM trades WHERE slot_id=? AND ticker=? ORDER BY id",
             (slot_id, ticker),
@@ -127,7 +128,7 @@ def _trade_sides(db_path: Path, slot_id: int, ticker: str) -> tuple[str, ...]:
 
 
 def _position_absent(db_path: Path, slot_id: int, ticker: str) -> bool:
-    with sqlite3.connect(db_path) as connection:
+    with closing(sqlite3.connect(db_path)) as connection, connection:
         row = connection.execute(
             "SELECT 1 FROM positions WHERE slot_id=? AND ticker=?",
             (slot_id, ticker),
@@ -136,7 +137,7 @@ def _position_absent(db_path: Path, slot_id: int, ticker: str) -> bool:
 
 
 def _slot_capital(db_path: Path, slot_id: int) -> float:
-    with sqlite3.connect(db_path) as connection:
+    with closing(sqlite3.connect(db_path)) as connection, connection:
         row = connection.execute(
             "SELECT current_capital FROM slots WHERE id=?", (slot_id,)
         ).fetchone()

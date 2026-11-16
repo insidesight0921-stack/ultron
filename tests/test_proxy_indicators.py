@@ -391,3 +391,155 @@ def test_snapshot_names_the_indicators_that_carry_risk_information():
     assert "다음 날 방향 예측력이 없다고" in out
     assert "ℹ️ 외국인 순매수(5일): risk_off 뒤 변동성이 실제로 컸다" in out
     assert "VIX: risk_off" not in out
+
+
+# ─── 낡은 값을 현재 값으로 내지 않는다 (2026-11-12, series_cache 계약) ───
+
+def _fx_days(n: int, end: str = "20261111") -> list[str]:
+    from datetime import datetime, timedelta
+    last = datetime.strptime(end, "%Y%m%d")
+    return [(last - timedelta(days=n - 1 - i)).strftime("%Y%m%d") for i in range(n)]
+
+
+def _fake_ecos(monkeypatch, rows):
+    import quant_bot as qb
+    monkeypatch.setattr(qb, "_fetch_ecos_series_raw", lambda *a, **k: {"rows": rows})
+    monkeypatch.setattr(qb, "_parse_ecos_series", lambda payload: payload["rows"])
+
+
+def test_an_fx_refresh_merges_into_the_long_history_instead_of_shadowing_it(
+        tmp_path, monkeypatch):
+    """2026-09-09~11-11: 3개월 창이 새 파일명으로 502일 이력을 가렸다."""
+    import json
+
+    import price_sanity as ps
+    import proxy_indicators as pi
+    import series_cache as sc
+
+    monkeypatch.setattr(ps, "_cache_root", lambda: tmp_path)
+    old = _fx_days(400, end="20261020")
+    (tmp_path / "fx").mkdir(parents=True)
+    (tmp_path / "fx" / "usdkrw_20261020.json").write_text(json.dumps(
+        {"series": {"date": old, "close": [1300.0] * 400}}), encoding="utf-8")
+    fresh = _fx_days(60, end="20261111")
+    _fake_ecos(monkeypatch, [(d, 1350.0) for d in fresh])
+
+    closes, as_of = pi._fx_series(refresh=True, today="20261112")
+
+    assert as_of == "20261111" and len(closes) == 60
+    latest = sc.load_latest("fx")
+    assert latest["path"].endswith("usdkrw_20261111.json")
+    assert latest["rows"] == 400 + 22          # 10-21 ~ 11-11이 새로 붙었다
+    assert latest["series"]["date"][0] == old[0]
+
+
+def test_a_refresh_that_is_still_stale_is_not_presented_as_current(
+        tmp_path, monkeypatch):
+    """상류가 멈추면 「방금 받았다」는 이유로 묵은 값이 현재 값이 됐다."""
+    import price_sanity as ps
+    import proxy_indicators as pi
+
+    monkeypatch.setattr(ps, "_cache_root", lambda: tmp_path)
+    stuck = _fx_days(60, end="20261001")
+    _fake_ecos(monkeypatch, [(d, 1350.0) for d in stuck])
+
+    closes, as_of = pi._fx_series(refresh=True, today="20261112")
+
+    assert closes == []                 # 변화율을 내지 않는다
+    assert as_of == "20261001"          # 언제 멈췄는지는 남긴다
+
+
+def test_a_fresh_fx_cache_is_used_without_touching_the_network(tmp_path, monkeypatch):
+    import json
+
+    import price_sanity as ps
+    import proxy_indicators as pi
+    import quant_bot as qb
+
+    monkeypatch.setattr(ps, "_cache_root", lambda: tmp_path)
+    days = _fx_days(30, end="20261110")
+    (tmp_path / "fx").mkdir(parents=True)
+    (tmp_path / "fx" / "usdkrw_20261110.json").write_text(json.dumps(
+        {"series": {"date": days, "close": [1300.0] * 30}}), encoding="utf-8")
+    monkeypatch.setattr(qb, "_fetch_ecos_series_raw",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("네트워크 호출")))
+    closes, as_of = pi._fx_series(refresh=True, today="20261112")
+    assert len(closes) == 30 and as_of == "20261110"
+
+
+def test_the_change_is_not_measured_across_a_hole_in_the_history():
+    import proxy_indicators as pi
+
+    dates = ["20260101", "20260102", "20261109", "20261110", "20261111"]
+    tail_d, tail_c = pi.contiguous_tail(dates, [1.0, 2.0, 3.0, 4.0, 5.0])
+    assert tail_d == ["20261109", "20261110", "20261111"] and tail_c == [3.0, 4.0, 5.0]
+    assert pi.contiguous_tail([], []) == ([], [])
+
+
+def test_a_stale_live_value_becomes_unknown_and_keeps_its_date():
+    import proxy_indicators as pi
+
+    value, why = pi.current_or_unknown(15.2, "2026-08-28", "vix", today="20261026")
+    assert value is None and "20260828" in why
+    assert pi.current_or_unknown(19.9, "2026-11-09", "vix", today="20261112") == (19.9, "")
+    # 값이 애초에 없으면 낡았다는 말도 하지 않는다 — 이유는 조회 실패 쪽에 있다.
+    assert pi.current_or_unknown(None, None, "vix", today="20261112") == (None, "")
+    # 기준일을 모르는 값은 현재 값이라고 말할 근거가 없다.
+    assert pi.current_or_unknown(19.9, None, "vix", today="20261112")[0] is None
+
+
+def test_the_snapshot_reports_a_stale_vix_and_flow_as_missing(monkeypatch):
+    import proxy_indicators as pi
+
+    monkeypatch.setattr(pi.env_config, "ensure_env", lambda keys: [])
+    monkeypatch.setattr(pi, "_kospi_series", lambda **k: ([], None))
+    monkeypatch.setattr(pi, "_vkospi_latest", lambda **k: (None, None))
+    monkeypatch.setattr(pi, "_fx_series", lambda **k: ([], None))
+    monkeypatch.setattr(pi, "_finance_value",
+                        lambda name: (15.2, "2020-01-02") if name == "VIX" else (None, None))
+    monkeypatch.setattr(pi, "_foreign_net", lambda *a, **k: (1234.5, "2020-01-02"))
+
+    snap = pi.snapshot()
+    by_name = {i["name"]: i for i in snap["indicators"]}
+
+    for name in ("VIX", "외국인 순매수(5일)"):
+        item = by_name[name]
+        assert item["value"] is None and item["state"] == "unknown"
+        assert item["as_of"] == "2020-01-02"
+        assert "낡아 쓰지 않음" in item["note"]
+        assert name in snap["summary"]["missing"]
+
+
+def test_the_foreign_flow_fetch_is_bounded_and_quiet(monkeypatch, capsys):
+    """pykrx에는 시간 제한이 없고 로그인 ID를 stdout에 찍는다."""
+    import sys
+    import threading
+    import types
+
+    import pandas as pd
+
+    import proxy_indicators as pi
+
+    release = threading.Event()
+    state = {"hang": False}
+
+    def trading_value(start, end, market):
+        print("로그인 ID: secret-user")
+        if state["hang"]:
+            release.wait(30)
+        return pd.DataFrame({"외국인합계": [1e8, 2e8, 3e8]},
+                            index=pd.to_datetime(["2026-11-09", "2026-11-10", "2026-11-11"]))
+
+    pykrx = types.ModuleType("pykrx")
+    pykrx.stock = types.SimpleNamespace(get_market_trading_value_by_date=trading_value)
+    monkeypatch.setitem(sys.modules, "pykrx", pykrx)
+
+    assert pi._foreign_net(days=5) == (6.0, "2026-11-11")
+    assert "secret-user" not in capsys.readouterr().out
+
+    state["hang"] = True
+    monkeypatch.setattr(pi, "FOREIGN_NET_TIMEOUT_SEC", 0.05)
+    try:
+        assert pi._foreign_net(days=5) == (None, None)      # 멈춰도 돌아온다
+    finally:
+        release.set()

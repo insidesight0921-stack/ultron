@@ -1,124 +1,55 @@
 #!/usr/bin/env python3
-"""Atomic, default-disabled runtime bundle for Private writes.
+"""Private 쓰기 런타임: 활성화 파일 하나 + 디스크에서 확인되는 조건.
 
-Activation requires one private JSON file referenced by one environment key.
-No individual component flag or database path is accepted from the runtime
-environment.  With the key absent this module reads no file and returns None.
+`AI_AGENT_PRIVATE_WRITE_BUNDLE_PATH`가 없으면 아무 파일도 읽지 않고 None을 돌려준다
+(쓰기 미도입 환경). 있으면 **한 번** 아래만 확인한다.
+
+  1. 활성화 파일이 Private 루트의 정해진 자리에 있고 소유자 전용인가
+  2. JSON이 온전하고 `enabled`가 true인가, 일정·Paper 구획의 `enabled`가 bool인가
+  3. Private API 토큰이 환경에 있는가(32자 이상, 공백 없음)
+  4. 대상 DB가 소유자 전용이고 `PRAGMA quick_check`가 ok이며 전제 테이블이 있는가
+
+2026-11-12 이전에는 여기서 "dry-run cutover"를 다시 돌려 번들 지문을 재계산했다.
+그 지문에는 고정 백업 manifest의 내용 해시와 코드 상수(호출자 정책표 등)가 들어가서,
+백업 스냅샷 하나를 지우거나 정책표를 고치면 번들을 재발급해야 서비스가 떴다. 번들이
+스스로 적어 둔 플래그(`rollback_verified` 등)도 검사했지만 그것은 자기 증명이었다.
+지금은 그 필드들을 **읽지 않는다** — 기존 파일은 그대로 실리고, 재발급은 필요 없다.
+
+백업 신선도는 기동 조건이 아니다(`private_write_readiness.backup_freshness_status`).
 """
 
 from __future__ import annotations
 
 import json
-import hashlib
 import os
-import re
-import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
 
-from private_data_api_client import PrivateDataClient
+from private_data_api_client import TOKEN_ENV, PrivateDataClient, validate_client_token
 from private_paper_write_consumer import PaperTradeWriteExecutor
-from private_paper_write_cutover import (
-    PAPER_LEGACY_RUNTIME_WRITERS,
-    PaperWriteCutoverConfig,
-    build_paper_write_cutover_dry_run,
-)
-from private_paper_write_readiness import (
-    PAPER_API_OWNER,
-    PAPER_TARGET_CALLER_POLICIES,
-    PaperCallerPolicy,
-    PaperWriteReadinessEvidence,
-)
+from private_paper_write_readiness import PAPER_NON_EMPTY_TABLES, PAPER_REQUIRED_TABLES
 from private_paper_write_store import PaperTradeWriteStore
 from private_schedule_write_consumer import ScheduleWriteExecutor
-from private_schedule_write_cutover import (
-    LEGACY_SCHEDULE_USER_WRITER,
-    ScheduleWriteCutoverConfig,
-    build_schedule_write_cutover_dry_run,
-)
-from private_schedule_write_readiness import (
-    SCHEDULE_NOTIFIER_OPERATIONS,
-    SCHEDULE_NOTIFIER_OWNER,
-    ScheduleWriteReadinessEvidence,
-)
 from private_schedule_write_store import ScheduleWriteStore
 from private_watchlist_write_consumer import WatchlistWriteExecutor
 from private_watchlist_write_store import WatchlistWriteStore
-from private_data_security import default_paths as default_security_paths
-from private_write_cutover import (
-    LEGACY_WRITER_OWNER,
-    PrivateWriteCutoverConfig,
-    build_private_write_cutover_dry_run,
-)
 from private_write_readiness import (
-    DEFAULT_MAX_BACKUP_AGE,
     PrivateWriteActivationPermit,
-    PrivateWriteReadinessEvidence,
+    PrivateWriteReadinessError,
+    _canonical_path_text,
     issue_private_write_activation_permit,
 )
 from storage_paths import PATHS
 
 BUNDLE_PATH_ENV = "AI_AGENT_PRIVATE_WRITE_BUNDLE_PATH"
 BUNDLE_FILENAME = "private-write-activation.json"
-LEGACY_BUNDLE_VERSION = 1
-BUNDLE_VERSION = 2
-PAPER_BUNDLE_VERSION = 3
+# v1=관심종목, v2=+일정, v3=+Paper. 구획이 없는 버전은 그 도메인이 꺼진 것이다.
+SUPPORTED_BUNDLE_VERSIONS = frozenset({1, 2, 3})
 MAX_BUNDLE_BYTES = 16_384
-_BUNDLE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
-_V1_CONFIG_KEYS = frozenset(
-    {
-        "version",
-        "enabled",
-        "bundle_id",
-        "api_writer_enabled",
-        "client_writes_enabled",
-        "consumer_executor_enabled",
-        "writer_owner",
-        "current_writer_owner",
-        "backup_manifest",
-        "user_approval_required",
-        "direct_db_fallback_disabled",
-        "rollback_verified",
-        "automatic_backup_restore",
-    }
-)
-_V2_CONFIG_KEYS = _V1_CONFIG_KEYS | {"schedule"}
-_V3_CONFIG_KEYS = _V2_CONFIG_KEYS | {"paper"}
-_SCHEDULE_ENABLED_KEYS = frozenset(
-    {
-        "enabled",
-        "api_writer_enabled",
-        "client_writes_enabled",
-        "consumer_executor_enabled",
-        "user_writer_owner",
-        "current_user_writer_owner",
-        "notifier_enabled",
-        "notifier_writer_owner",
-        "notifier_operations",
-        "notifier_uses_same_database",
-        "telegram_direct_user_mutations_disabled",
-        "notifier_user_mutations_disabled",
-    }
-)
-_PAPER_ENABLED_KEYS = frozenset(
-    {
-        "enabled",
-        "api_writer_enabled",
-        "client_writes_enabled",
-        "consumer_executor_enabled",
-        "writer_owner",
-        "current_runtime_writer_owners",
-        "current_operator_cli_rollback_only",
-        "caller_policies",
-        "consumers_use_private_api",
-        "consumers_use_same_database",
-        "paper_ui_direct_writes_disabled",
-        "telegram_direct_writes_disabled",
-        "operator_cli_rollback_only",
-    }
-)
+# assistant.db에 쓰기를 켜려면 있어야 하는 테이블. 빈 파일·엉뚱한 파일을 걸러낸다.
+WATCHLIST_REQUIRED_TABLES = frozenset({"watchlist"})
+SCHEDULE_REQUIRED_TABLES = frozenset({"events"})
 
 
 class PrivateWriteRuntimeError(RuntimeError):
@@ -129,8 +60,9 @@ class PrivateWriteRuntimeError(RuntimeError):
 
 @dataclass(frozen=True)
 class PrivateWriteRuntimeBundle:
-    bundle_id: str
-    activation_fingerprint: str
+    """검사를 통과한 활성화. writer·client·executor는 여기서만 만든다."""
+
+    version: int
     _database_path: Path = field(repr=False)
     _permit: PrivateWriteActivationPermit = field(repr=False)
     schedule_writes_enabled: bool = False
@@ -236,12 +168,8 @@ class PrivateWriteRuntimeBundle:
         return self._paper_permit
 
 
-def _canonical_path_text(path: Path) -> str:
-    """Compare macOS paths without treating NFC/NFD spelling as drift."""
-    return unicodedata.normalize("NFD", os.fspath(path.resolve()))
-
-
 def _require_private_config_file(path: Path, private_root: Path) -> Path:
+    """활성화 파일은 Private 루트의 정해진 이름 하나뿐이다 — 다른 경로는 받지 않는다."""
     try:
         root_valid = (
             private_root.is_absolute()
@@ -266,11 +194,30 @@ def _require_private_config_file(path: Path, private_root: Path) -> Path:
     return path
 
 
-def _load_config(path: Path) -> dict[str, object]:
+def _section_enabled(payload: dict[str, object], name: str, *, present: bool) -> bool:
+    """일정·Paper 구획의 `enabled`. 그 버전에 없는 구획은 꺼진 것으로 본다."""
+    if not present:
+        return False
+    section = payload.get(name)
+    if not isinstance(section, dict) or type(section.get("enabled")) is not bool:
+        raise PrivateWriteRuntimeError(f"invalid_{name}_bundle_schema")
+    return bool(section["enabled"])
+
+
+def _load_activation(path: Path) -> tuple[int, bool, bool]:
+    """활성화 파일 → (version, 일정 켜짐, Paper 켜짐).
+
+    읽는 필드는 `version`, `enabled`, `schedule.enabled`, `paper.enabled`뿐이다.
+    예전 번들의 나머지 필드(bundle_id, backup_manifest, *_enabled, *_owner,
+    caller_policies …)는 있어도 읽지 않는다 — 번들이 스스로에 대해 적어 둔 말이라
+    확인할 방법이 없다. DB 경로와 토큰은 애초에 이 파일에서 오지 않는다.
+    """
+
     def reject_duplicate_keys(pairs):
         result = {}
         for key, value in pairs:
             if key in result:
+                # 같은 키가 두 번이면 어느 `enabled`를 믿을지 정할 수 없다.
                 raise PrivateWriteRuntimeError("duplicate_bundle_key")
             result[key] = value
         return result
@@ -285,157 +232,18 @@ def _load_config(path: Path) -> dict[str, object]:
     if not isinstance(payload, dict):
         raise PrivateWriteRuntimeError("invalid_bundle_schema")
     version = payload.get("version")
-    if version not in {
-        LEGACY_BUNDLE_VERSION,
-        BUNDLE_VERSION,
-        PAPER_BUNDLE_VERSION,
-    }:
+    if type(version) is not int or version not in SUPPORTED_BUNDLE_VERSIONS:
         raise PrivateWriteRuntimeError("unsupported_bundle_version")
-    if version == LEGACY_BUNDLE_VERSION:
-        expected_keys = _V1_CONFIG_KEYS
-    elif version == BUNDLE_VERSION:
-        expected_keys = _V2_CONFIG_KEYS
-    else:
-        expected_keys = _V3_CONFIG_KEYS
-    if set(payload) != expected_keys:
-        raise PrivateWriteRuntimeError("invalid_bundle_schema")
-    boolean_keys = (
-        "enabled",
-        "api_writer_enabled",
-        "client_writes_enabled",
-        "consumer_executor_enabled",
-        "user_approval_required",
-        "direct_db_fallback_disabled",
-        "rollback_verified",
-        "automatic_backup_restore",
-    )
-    if any(type(payload[key]) is not bool for key in boolean_keys):
+    enabled = payload.get("enabled")
+    if type(enabled) is not bool:
         raise PrivateWriteRuntimeError("invalid_bundle_flags")
-    if (
-        not all(
-            payload[key]
-            for key in (
-                "enabled",
-                "api_writer_enabled",
-                "client_writes_enabled",
-                "consumer_executor_enabled",
-                "user_approval_required",
-                "direct_db_fallback_disabled",
-                "rollback_verified",
-            )
-        )
-        or payload["automatic_backup_restore"] is not False
-    ):
-        raise PrivateWriteRuntimeError("incomplete_atomic_activation")
-    bundle_id = payload["bundle_id"]
-    if not isinstance(bundle_id, str) or _BUNDLE_ID_RE.fullmatch(bundle_id) is None:
-        raise PrivateWriteRuntimeError("invalid_bundle_id")
-    if payload["writer_owner"] != "private-data-api":
-        raise PrivateWriteRuntimeError("invalid_target_writer_owner")
-    if payload["current_writer_owner"] not in {"", LEGACY_WRITER_OWNER}:
-        raise PrivateWriteRuntimeError("invalid_current_writer_owner")
-    if version == LEGACY_BUNDLE_VERSION:
-        payload["schedule"] = {"enabled": False}
-    else:
-        _validate_schedule_config(payload["schedule"])
-    if version == PAPER_BUNDLE_VERSION:
-        _validate_paper_config(payload["paper"])
-    else:
-        payload["paper"] = {"enabled": False}
-    return payload
-
-
-def _validate_schedule_config(value: object) -> None:
-    if not isinstance(value, dict) or type(value.get("enabled")) is not bool:
-        raise PrivateWriteRuntimeError("invalid_schedule_bundle_schema")
-    if value["enabled"] is False:
-        if set(value) != {"enabled"}:
-            raise PrivateWriteRuntimeError("incomplete_schedule_activation")
-        return
-    if set(value) != _SCHEDULE_ENABLED_KEYS:
-        raise PrivateWriteRuntimeError("invalid_schedule_bundle_schema")
-    boolean_keys = (
-        "api_writer_enabled",
-        "client_writes_enabled",
-        "consumer_executor_enabled",
-        "notifier_enabled",
-        "notifier_uses_same_database",
-        "telegram_direct_user_mutations_disabled",
-        "notifier_user_mutations_disabled",
-    )
-    if any(type(value.get(key)) is not bool for key in boolean_keys):
-        raise PrivateWriteRuntimeError("invalid_schedule_bundle_flags")
-    if not all(value[key] for key in boolean_keys):
-        raise PrivateWriteRuntimeError("incomplete_schedule_activation")
-    if value["user_writer_owner"] != "private-data-api":
-        raise PrivateWriteRuntimeError("invalid_schedule_user_writer_owner")
-    if value["current_user_writer_owner"] != LEGACY_SCHEDULE_USER_WRITER:
-        raise PrivateWriteRuntimeError("invalid_schedule_current_writer_owner")
-    if value["notifier_writer_owner"] != SCHEDULE_NOTIFIER_OWNER:
-        raise PrivateWriteRuntimeError("invalid_schedule_notifier_owner")
-    operations = value["notifier_operations"]
-    if (
-        not isinstance(operations, list)
-        or tuple(operations) != SCHEDULE_NOTIFIER_OPERATIONS
-    ):
-        raise PrivateWriteRuntimeError("invalid_schedule_notifier_operations")
-
-
-def _paper_policy_payload() -> list[dict[str, object]]:
-    return [
-        {
-            "caller": policy.caller,
-            "operations": list(policy.operations),
-            "approval_mode": policy.approval_mode,
-        }
-        for policy in PAPER_TARGET_CALLER_POLICIES
-    ]
-
-
-def _validate_paper_config(value: object) -> None:
-    if not isinstance(value, dict) or type(value.get("enabled")) is not bool:
-        raise PrivateWriteRuntimeError("invalid_paper_bundle_schema")
-    if value["enabled"] is False:
-        if set(value) != {"enabled"}:
-            raise PrivateWriteRuntimeError("incomplete_paper_activation")
-        return
-    if set(value) != _PAPER_ENABLED_KEYS:
-        raise PrivateWriteRuntimeError("invalid_paper_bundle_schema")
-    boolean_keys = (
-        "api_writer_enabled",
-        "client_writes_enabled",
-        "consumer_executor_enabled",
-        "current_operator_cli_rollback_only",
-        "consumers_use_private_api",
-        "consumers_use_same_database",
-        "paper_ui_direct_writes_disabled",
-        "telegram_direct_writes_disabled",
-        "operator_cli_rollback_only",
-    )
-    if any(type(value.get(key)) is not bool for key in boolean_keys):
-        raise PrivateWriteRuntimeError("invalid_paper_bundle_flags")
-    if not all(value[key] for key in boolean_keys):
-        raise PrivateWriteRuntimeError("incomplete_paper_activation")
-    if value["writer_owner"] != PAPER_API_OWNER:
-        raise PrivateWriteRuntimeError("invalid_paper_writer_owner")
-    owners = value["current_runtime_writer_owners"]
-    if not isinstance(owners, list) or tuple(owners) != PAPER_LEGACY_RUNTIME_WRITERS:
-        raise PrivateWriteRuntimeError("invalid_paper_current_writer_owners")
-    if value["caller_policies"] != _paper_policy_payload():
-        raise PrivateWriteRuntimeError("invalid_paper_caller_policies")
-
-
-def _combined_bundle_id(watchlist_bundle_id: str, schedule_bundle_id: str) -> str:
-    payload = f"private-write-runtime-v2\0{watchlist_bundle_id}\0{schedule_bundle_id}"
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _paper_combined_bundle_id(
-    assistant_bundle_id: str,
-    paper_bundle_id: str,
-) -> str:
-    payload = f"private-write-runtime-v3\0{assistant_bundle_id}\0{paper_bundle_id}"
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    if enabled is not True:
+        # 파일이 "꺼짐"이라고 말하면 None(=쓰기 미도입)으로 돌려주면 안 된다. 그러면
+        # 소비자가 예전 직접 DB 쓰기 경로로 내려간다. 잠금으로 답한다.
+        raise PrivateWriteRuntimeError("activation_disabled")
+    schedule = _section_enabled(payload, "schedule", present=version >= 2)
+    paper = _section_enabled(payload, "paper", present=version >= 3)
+    return version, schedule, paper
 
 
 def load_private_write_runtime_bundle(
@@ -444,212 +252,57 @@ def load_private_write_runtime_bundle(
     database_path: Path = PATHS.watchlist_db,
     paper_database_path: Path = PATHS.paper_db,
     private_root: Path = PATHS.private_root,
-    backup_root: Path | None = None,
-    now: datetime | None = None,
-    max_backup_age: timedelta = DEFAULT_MAX_BACKUP_AGE,
 ) -> PrivateWriteRuntimeBundle | None:
-    """Return None when absent; otherwise validate the entire atomic bundle."""
+    """활성화 키가 없으면 None. 있으면 한 번 검사하고, 실패하면 예외로 답한다.
+
+    예외는 두 가지뿐이다(둘 다 RuntimeError): 활성화 파일·토큰 문제는
+    `PrivateWriteRuntimeError(code)`, DB 문제는 `PrivateWriteReadinessError(codes)`.
+    호출자는 이를 "쓰기 잠금"으로 처리한다 — 8091은 읽기 전용으로 뜨고
+    (`private_data_api.load_runtime_bundle_or_lock`), 봇과 UI도 뜬 채 쓰기만 잠근다.
+    """
     source = os.environ if environ is None else environ
     configured = str(source.get(BUNDLE_PATH_ENV, "")).strip()
     if not configured:
         return None
     bundle_path = _require_private_config_file(Path(configured), Path(private_root))
-    payload = _load_config(bundle_path)
-
-    backup_value = payload["backup_manifest"]
-    if not isinstance(backup_value, str) or not backup_value.strip():
-        raise PrivateWriteRuntimeError("invalid_backup_manifest")
-    backup_manifest = Path(backup_value)
-    if not backup_manifest.is_absolute():
-        raise PrivateWriteRuntimeError("invalid_backup_manifest")
-    backup_manifest = backup_manifest.resolve()
-    approved_backup_root = Path(
-        backup_root if backup_root is not None else default_security_paths().backup_root
-    ).resolve()
+    version, schedule_enabled, paper_enabled = _load_activation(bundle_path)
     try:
-        backup_location_valid = (
-            approved_backup_root.is_absolute()
-            and not approved_backup_root.is_symlink()
-            and approved_backup_root.is_dir()
-            and approved_backup_root.stat().st_mode & 0o077 == 0
-            and backup_manifest.name == "manifest.json"
-            and _canonical_path_text(backup_manifest.parent.parent)
-            == _canonical_path_text(approved_backup_root)
-        )
-    except OSError:
-        backup_location_valid = False
-    if not backup_location_valid:
-        raise PrivateWriteRuntimeError("invalid_backup_location")
-    current_owner = str(payload["current_writer_owner"])
-    evidence = PrivateWriteReadinessEvidence(
-        api_writer_enabled=bool(payload["api_writer_enabled"]),
-        client_writes_enabled=bool(payload["client_writes_enabled"]),
-        consumer_executor_enabled=bool(payload["consumer_executor_enabled"]),
-        writer_owners=(str(payload["writer_owner"]),),
-        database_path=Path(database_path).resolve(),
-        backup_manifest_path=backup_manifest,
-        user_approval_required=bool(payload["user_approval_required"]),
-        direct_db_fallback_disabled=bool(payload["direct_db_fallback_disabled"]),
-        rollback_verified=bool(payload["rollback_verified"]),
-    )
-    cutover = build_private_write_cutover_dry_run(
-        PrivateWriteCutoverConfig(
-            readiness_evidence=evidence,
-            current_api_writer_enabled=False,
-            current_client_writes_enabled=False,
-            current_consumer_executor_enabled=False,
-            current_writer_owners=(current_owner,) if current_owner else (),
-            automatic_backup_restore=bool(payload["automatic_backup_restore"]),
-        ),
-        now=now,
-        max_backup_age=max_backup_age,
-    )
-    schedule_config = payload["schedule"]
-    schedule_enabled = bool(schedule_config["enabled"])
-    expected_bundle_id = cutover.bundle_id
-    schedule_activation_fingerprint = cutover.activation_fingerprint
-    if schedule_enabled:
-        schedule_private_evidence = PrivateWriteReadinessEvidence(
-            api_writer_enabled=bool(schedule_config["api_writer_enabled"]),
-            client_writes_enabled=bool(schedule_config["client_writes_enabled"]),
-            consumer_executor_enabled=bool(
-                schedule_config["consumer_executor_enabled"]
-            ),
-            writer_owners=(str(schedule_config["user_writer_owner"]),),
-            database_path=evidence.database_path,
-            backup_manifest_path=backup_manifest,
-            user_approval_required=bool(payload["user_approval_required"]),
-            direct_db_fallback_disabled=bool(payload["direct_db_fallback_disabled"]),
-            rollback_verified=bool(payload["rollback_verified"]),
-        )
-        schedule_evidence = ScheduleWriteReadinessEvidence(
-            private_write_evidence=schedule_private_evidence,
-            notifier_enabled=bool(schedule_config["notifier_enabled"]),
-            notifier_writer_owners=(str(schedule_config["notifier_writer_owner"]),),
-            notifier_operations=tuple(schedule_config["notifier_operations"]),
-            notifier_uses_same_database=bool(
-                schedule_config["notifier_uses_same_database"]
-            ),
-            telegram_direct_user_mutations_disabled=bool(
-                schedule_config["telegram_direct_user_mutations_disabled"]
-            ),
-            notifier_user_mutations_disabled=bool(
-                schedule_config["notifier_user_mutations_disabled"]
-            ),
-        )
-        schedule_cutover = build_schedule_write_cutover_dry_run(
-            ScheduleWriteCutoverConfig(
-                readiness_evidence=schedule_evidence,
-                current_api_schedule_writer_enabled=False,
-                current_schedule_client_enabled=False,
-                current_schedule_executor_enabled=False,
-                current_user_mutation_writer_owners=(
-                    str(schedule_config["current_user_writer_owner"]),
-                ),
-                current_notifier_enabled=bool(schedule_config["notifier_enabled"]),
-                current_notifier_writer_owners=(
-                    str(schedule_config["notifier_writer_owner"]),
-                ),
-                current_notifier_operations=tuple(
-                    schedule_config["notifier_operations"]
-                ),
-                automatic_backup_restore=bool(payload["automatic_backup_restore"]),
-            ),
-            now=now,
-            max_backup_age=max_backup_age,
-        )
-        expected_bundle_id = _combined_bundle_id(
-            cutover.bundle_id,
-            schedule_cutover.bundle_id,
-        )
-        schedule_activation_fingerprint = schedule_cutover.activation_fingerprint
-    paper_config = payload["paper"]
-    paper_enabled = bool(paper_config["enabled"])
-    paper_database: Path | None = None
+        validate_client_token(str(source.get(TOKEN_ENV, "")))
+    except ValueError as exc:
+        # 토큰이 없으면 client 생성에서 ValueError로 죽던 것을 잠금 사유로 바꾼다.
+        raise PrivateWriteRuntimeError("invalid_private_api_token") from exc
+
+    failed: list[str] = []
+    permit: PrivateWriteActivationPermit | None = None
     paper_permit: PrivateWriteActivationPermit | None = None
+    database = Path(database_path).resolve()
+    assistant_tables = WATCHLIST_REQUIRED_TABLES | (
+        SCHEDULE_REQUIRED_TABLES if schedule_enabled else frozenset()
+    )
+    try:
+        permit = issue_private_write_activation_permit(
+            database, required_tables=assistant_tables
+        )
+    except PrivateWriteReadinessError as exc:
+        failed.extend(exc.failed_codes)
+    paper_database: Path | None = None
     if paper_enabled:
         paper_database = Path(paper_database_path).resolve()
-        paper_private_evidence = PrivateWriteReadinessEvidence(
-            api_writer_enabled=bool(paper_config["api_writer_enabled"]),
-            client_writes_enabled=bool(paper_config["client_writes_enabled"]),
-            consumer_executor_enabled=bool(paper_config["consumer_executor_enabled"]),
-            writer_owners=(str(paper_config["writer_owner"]),),
-            database_path=paper_database,
-            backup_manifest_path=backup_manifest,
-            user_approval_required=bool(payload["user_approval_required"]),
-            direct_db_fallback_disabled=bool(payload["direct_db_fallback_disabled"]),
-            rollback_verified=bool(payload["rollback_verified"]),
-        )
-        paper_policies = tuple(
-            PaperCallerPolicy(
-                caller=str(policy["caller"]),
-                operations=tuple(policy["operations"]),
-                approval_mode=str(policy["approval_mode"]),
+        try:
+            paper_permit = issue_private_write_activation_permit(
+                paper_database,
+                required_tables=PAPER_REQUIRED_TABLES,
+                non_empty_tables=PAPER_NON_EMPTY_TABLES,
             )
-            for policy in paper_config["caller_policies"]
-        )
-        paper_evidence = PaperWriteReadinessEvidence(
-            private_write_evidence=paper_private_evidence,
-            caller_policies=paper_policies,
-            consumers_use_private_api=bool(paper_config["consumers_use_private_api"]),
-            consumers_use_same_database=bool(
-                paper_config["consumers_use_same_database"]
-            ),
-            paper_ui_direct_writes_disabled=bool(
-                paper_config["paper_ui_direct_writes_disabled"]
-            ),
-            telegram_direct_writes_disabled=bool(
-                paper_config["telegram_direct_writes_disabled"]
-            ),
-            operator_cli_rollback_only=bool(paper_config["operator_cli_rollback_only"]),
-        )
-        paper_cutover = build_paper_write_cutover_dry_run(
-            PaperWriteCutoverConfig(
-                readiness_evidence=paper_evidence,
-                current_api_paper_writer_enabled=False,
-                current_paper_client_enabled=False,
-                current_paper_executor_enabled=False,
-                current_runtime_writer_owners=tuple(
-                    paper_config["current_runtime_writer_owners"]
-                ),
-                current_operator_cli_rollback_only=bool(
-                    paper_config["current_operator_cli_rollback_only"]
-                ),
-                automatic_backup_restore=bool(payload["automatic_backup_restore"]),
-            ),
-            now=now,
-            max_backup_age=max_backup_age,
-        )
-        expected_bundle_id = _paper_combined_bundle_id(
-            expected_bundle_id,
-            paper_cutover.bundle_id,
-        )
-    if expected_bundle_id != payload["bundle_id"]:
-        raise PrivateWriteRuntimeError("bundle_fingerprint_mismatch")
-    permit = issue_private_write_activation_permit(
-        evidence,
-        now=now,
-        max_backup_age=max_backup_age,
-    )
-    if permit.fingerprint != cutover.activation_fingerprint:
-        raise PrivateWriteRuntimeError("permit_fingerprint_mismatch")
-    if permit.fingerprint != schedule_activation_fingerprint:
-        raise PrivateWriteRuntimeError("schedule_permit_fingerprint_mismatch")
-    if paper_enabled:
-        assert paper_database is not None
-        paper_permit = issue_private_write_activation_permit(
-            paper_private_evidence,
-            now=now,
-            max_backup_age=max_backup_age,
-        )
-        if paper_permit.fingerprint != paper_cutover.activation_fingerprint:
-            raise PrivateWriteRuntimeError("paper_permit_fingerprint_mismatch")
-        if paper_permit.fingerprint == permit.fingerprint:
-            raise PrivateWriteRuntimeError("paper_permit_not_separate")
+        except PrivateWriteReadinessError as exc:
+            failed.extend(exc.failed_codes)
+    if failed or permit is None:
+        # 하나라도 실패하면 전부 잠근다. 도메인별로 반쯤 켜진 상태는 소비자 쪽
+        # 잠금(봇·UI는 전역 잠금 하나)과 맞지 않는다.
+        raise PrivateWriteReadinessError(tuple(failed))
     return PrivateWriteRuntimeBundle(
-        bundle_id=expected_bundle_id,
-        activation_fingerprint=cutover.activation_fingerprint,
-        _database_path=evidence.database_path,
+        version=version,
+        _database_path=database,
         _permit=permit,
         schedule_writes_enabled=schedule_enabled,
         paper_writes_enabled=paper_enabled,

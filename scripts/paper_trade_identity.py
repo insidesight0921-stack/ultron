@@ -123,16 +123,9 @@ PAPER_DIRECT_WRITER_INVENTORY = (
         approval_mode="operator-manual",
         target_mode="retire-direct-rollback-only",
     ),
-    PaperDirectWriterPolicy(
-        key="verified-backup-clone-rehearsal",
-        module="private_paper_write_rollback.py",
-        function="rehearse_paper_write_rollback",
-        operations=PAPER_TRADE_OPERATIONS,
-        current_owner="verified-backup-clone-rehearsal",
-        target_owner="none",
-        approval_mode="isolated-rehearsal",
-        target_mode="verified-backup-clone-only",
-    ),
+    # 2026-11-12: `verified-backup-clone-rehearsal`(private_paper_write_rollback.py)
+    # 항목을 뺐다. 그 리허설 도구는 `archive/private_write_migration/`으로 보관돼
+    # `scripts/`에 더 이상 직접 writer 호출부가 없다.
 )
 
 

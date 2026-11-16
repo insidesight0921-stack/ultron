@@ -282,7 +282,8 @@ def run(
 
 
 def _cli() -> None:
-    import argparse, sys
+    import argparse
+    import sys
 
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=sorted(VALID_ACTIONS))

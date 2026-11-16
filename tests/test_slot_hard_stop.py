@@ -212,9 +212,14 @@ def test_telegram_monitor_records_and_alerts():
 
 def test_telegram_auto_buy_paths_guarded():
     """키움·콴텍 두 자동 매수 경로 모두 관문을 지난다."""
+    # 2026-11-12: 키움·콴텍 승인 콜백의 실행 흐름이 `rebalance_exec.run_approval` 한 벌로 합쳐졌다 —
+    # 관문은 한 곳이고, 두 콜백이 모두 그 흐름을 탄다.
+    flow = _read("rebalance_exec.py")
+    gate = "hard_stop = await asyncio.to_thread(deps.hard_stop_reason, slot_name)"
+    assert flow.count(gate) == 1
+    # 관문이 후보 목록을 비우는지 — 관문 바로 아래를 본다
+    after = flow[flow.index(gate):][:200]
+    assert "if hard_stop:" in after and "candidates = []" in after
     src = _read("telegram_bot.py")
-    assert src.count("hard_stop = _slot_hard_stop_reason(slot_name)") == 2
-    # 각 관문이 자기 목록을 비우는지 — 카운트가 아니라 관문 바로 아래를 본다
-    for anchor in ("new_results = []", "new_recs = []"):
-        i = src.index(f"        {anchor}")
-        assert "hard_stop" in src[max(0, i - 200):i]
+    assert "hard_stop_reason=lambda slot_name: _slot_hard_stop_reason(slot_name)" in src
+    assert src.count("await _rx.run_approval(") == 2

@@ -1,6 +1,5 @@
 """agent_bot 단위 테스트 — 루프·파싱·도구·샌드박스·step cap (mock LLM)."""
 from __future__ import annotations
-import json
 import pytest
 
 import agent_bot as ab

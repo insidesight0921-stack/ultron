@@ -46,11 +46,30 @@ def test_environment_override_wins_over_config(tmp_path, monkeypatch):
     assert sp.get_paths(tmp_path).layout == "legacy"
 
 
-def test_invalid_config_fails_closed_to_legacy(tmp_path):
+@pytest.mark.parametrize("body", [
+    '{"layout":"unknown"}',       # 모르는 값
+    '{"layout": "private-v1"',    # 깨진 JSON
+    '["private-v1"]',             # 객체가 아님
+    "",                           # 빈 파일
+])
+def test_a_present_but_unreadable_config_is_an_error_not_legacy(tmp_path, body):
+    """**2026-11-12.** 예전에는 이 경우 조용히 legacy를 골랐다("fail closed").
+
+    전환 전에는 그게 안전한 쪽이었다. 전환이 끝난 지금은 반대다 — 설정 파일 하나가
+    손상되면 모든 프로세스가 경고 없이 옛 `data/paper.db`(롤백용 원본)를 가리키고,
+    없으면 빈 DB를 만들어 시드까지 넣는다. 파일이 **없을 때만** legacy다.
+    """
     config = tmp_path / "data" / sp.LAYOUT_FILE_NAME
     config.parent.mkdir()
-    config.write_text('{"layout":"unknown"}', encoding="utf-8")
-    assert sp.get_paths(tmp_path).layout == "legacy"
+    config.write_text(body, encoding="utf-8")
+    with pytest.raises(sp.StorageLayoutError):
+        sp.get_paths(tmp_path)
+
+
+def test_an_unknown_environment_override_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.setenv(sp.LAYOUT_ENV, "privat-v1")          # 오타
+    with pytest.raises(sp.StorageLayoutError):
+        sp.get_paths(tmp_path)
 
 
 def test_explicit_invalid_layout_is_rejected(tmp_path):

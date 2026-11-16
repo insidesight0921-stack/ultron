@@ -8,8 +8,6 @@ separate cutover decision is made.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from paper_trade_identity import (
     PaperTradeWriteIdentity,
     validate_paper_trade_write_identity,
@@ -22,7 +20,7 @@ from private_paper_write_readiness import (
     PAPER_POLICY_APPROVAL_MODES,
     paper_caller_policy,
 )
-from private_write_readiness import require_private_write_activation_permit
+from private_write_consumer import ApprovalWriteExecutor, WriteExecutionResult
 
 
 class PaperTradeConsumerError(RuntimeError):
@@ -43,18 +41,24 @@ class PaperTradeTerminalState(PaperTradeConsumerError):
         self.state = state
 
 
-@dataclass(frozen=True)
-class PaperTradeExecutionResult:
-    operation: str
-    state: str
-    result: dict[str, object]
-    replayed: bool
-    request_id: str
-    approval_id: str
+class PaperTradeExecutionResult(WriteExecutionResult):
+    pass
 
 
-class PaperTradeWriteExecutor:
+class PaperTradeWriteExecutor(ApprovalWriteExecutor):
     """Compose caller scope, approval policy, and one-time Private API apply."""
+
+    noun = "Paper trade write"
+    approval_noun = "Paper trade"
+    client_label = "Private Paper write"
+    error_cls = PaperTradeConsumerError
+    disabled_cls = PaperTradeConsumerDisabled
+    terminal_cls = PaperTradeTerminalState
+    result_cls = PaperTradeExecutionResult
+    client_noun = "paper_trade_write"
+    client_enabled_attr = "paper_writes_enabled"
+    client_permit_attr = "paper_write_activation_permit"
+    permit_label = "Paper write"
 
     def __init__(
         self,
@@ -63,26 +67,9 @@ class PaperTradeWriteExecutor:
         enabled: bool = False,
         paper_write_activation_permit=None,
     ) -> None:
-        self.client = client
-        self.enabled = bool(enabled)
-        if self.enabled:
-            client_permit = require_private_write_activation_permit(
-                getattr(client, "paper_write_activation_permit", None)
-            )
-            self.paper_write_activation_permit = require_private_write_activation_permit(
-                paper_write_activation_permit,
-                matching_permit=client_permit,
-            )
-        elif paper_write_activation_permit is not None:
-            raise ValueError("Paper write activation permit requires enabled executor")
-        else:
-            self.paper_write_activation_permit = None
-
-    def _require_enabled(self) -> None:
-        if not self.enabled:
-            raise PaperTradeConsumerDisabled("Paper trade write executor is disabled")
-        if not bool(getattr(self.client, "paper_writes_enabled", False)):
-            raise PaperTradeConsumerDisabled("Private Paper write client is disabled")
+        self.paper_write_activation_permit = self._activate(
+            client, enabled=enabled, permit=paper_write_activation_permit
+        )
 
     def require_ready(
         self,
@@ -157,26 +144,6 @@ class PaperTradeWriteExecutor:
             payload["notes"] = notes
         return payload
 
-    @staticmethod
-    def _completed(
-        record: dict[str, object],
-        *,
-        replayed: bool,
-    ) -> PaperTradeExecutionResult:
-        result = record.get("result")
-        if record.get("state") != "applied" or not isinstance(result, dict):
-            raise PaperTradeConsumerError(
-                "Paper trade write did not produce an applied result"
-            )
-        return PaperTradeExecutionResult(
-            operation=str(record["operation"]),
-            state="applied",
-            result=dict(result),
-            replayed=replayed,
-            request_id=str(record["request_id"]),
-            approval_id=str(record["approval_id"]),
-        )
-
     def execute(
         self,
         *,
@@ -226,48 +193,9 @@ class PaperTradeWriteExecutor:
                 notes=notes,
             ),
         )
-        identity_args = {
-            "operation": operation,
-            "slot_id": bound.slot_id,
-            "request_id": identity.request_id,
-            "approval_id": identity.approval_id,
-            "idempotency_key": identity.idempotency_key,
-        }
-        preflight = self.client.preflight_paper_trade_write(**identity_args)
-        existed = bool(preflight["exists"])
-        state = preflight["state"]
-        if state == "applied":
-            return self._completed(preflight, replayed=True)
-        if state in {"rejected", "expired"}:
-            raise PaperTradeTerminalState(str(state))
-
-        submitted = self.client.submit_paper_trade_write(
-            **identity_args,
-            expected_version=int(preflight["expected_version"]),
+        return self._run_protocol(
+            operation=operation,
+            identity=identity,
             payload=bound.intent.payload,
-        )
-        state = submitted["state"]
-        if state == "applied":
-            return self._completed(submitted, replayed=True)
-        if state in {"rejected", "expired"}:
-            raise PaperTradeTerminalState(str(state))
-
-        if state == "pending":
-            approved = self.client.approve_paper_trade_write(
-                slot_id=bound.slot_id,
-                request_id=identity.request_id,
-                approval_id=identity.approval_id,
-            )
-            state = approved["state"]
-        if state != "approved":
-            raise PaperTradeConsumerError("Paper trade approval state is invalid")
-
-        applied = self.client.apply_paper_trade_write(
-            slot_id=bound.slot_id,
-            request_id=identity.request_id,
-            approval_id=identity.approval_id,
-        )
-        return self._completed(
-            applied,
-            replayed=existed or bool(submitted["replayed"]),
+            scope={"slot_id": bound.slot_id},
         )

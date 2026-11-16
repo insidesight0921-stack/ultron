@@ -95,6 +95,9 @@ def summarize(stats: list[dict]) -> dict:
         "overall_win_rate": (round(total_wins / total_closed * 100, 1)
                              if total_closed else None),
         "total_open_cost": round(total_open_cost),
+        # 데이터 품질 규칙으로 성과에서 뺀 거래(건수·손익). 실현손익에는 없다.
+        "excluded_n": sum(int(s.get("excluded_n") or 0) for s in stats),
+        "excluded_pnl": round(sum(s.get("excluded_pnl") or 0 for s in stats)),
         "active_slots": [s["slot_name"] for s in stats
                          if (s.get("n_closed") or 0) > 0 or (s.get("n_open_positions") or 0) > 0],
         "stale_slots": stale,
@@ -126,13 +129,15 @@ def format_report(stats: list[dict], summ: Optional[dict] = None) -> str:
             continue
         wr = s.get("win_rate")
         wr_s = f"{wr:.0f}%" if wr is not None else "-"
-        sharpe = s.get("sharpe")
+        # 일간 샤프(`sharpe`)는 여기서 계산하지 않는다(벤치마크 탭이 낸다). 예전에는
+        # 늘 None인 그 값을 "샤프 -"로 찍었다. 거래당 샤프를 **이름을 붙여** 보여준다.
+        sharpe = s.get("trade_sharpe")
         sh_s = f"{sharpe:.2f}" if sharpe is not None else "-"
         lines.append(
             f"\n• {name}: 실현 {_fmt_won(s.get('total_pnl'))} "
             f"({s.get('total_return_pct', 0):+.2f}%)\n"
             f"  완결 {nc}건 · 승률 {wr_s} · MDD {s.get('max_drawdown_pct', 0):.1f}% · "
-            f"샤프 {sh_s} · 보유 {s.get('n_open_positions', 0)}종목"
+            f"거래당 샤프 {sh_s} · 보유 {s.get('n_open_positions', 0)}종목"
         )
 
     lines.append("\n──────────")
@@ -147,6 +152,10 @@ def format_report(stats: list[dict], summ: Optional[dict] = None) -> str:
         lines.append(f"📉 최저: {summ['worst']['name']} ({summ['worst']['return_pct']:+.2f}%)")
     if summ.get("stale_slots"):
         lines.append(f"⚠️ 정체 슬롯(거래·보유 없음): {', '.join(summ['stale_slots'])}")
+    if summ.get("excluded_n"):
+        lines.append(
+            f"※ 데이터 품질 규칙으로 뺀 거래 {summ['excluded_n']}건"
+            f"({_fmt_won(summ.get('excluded_pnl'))})은 위 실현손익에 없습니다.")
     return "\n".join(lines)
 
 

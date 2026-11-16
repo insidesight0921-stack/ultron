@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -169,7 +170,7 @@ def database_signature(con: sqlite3.Connection) -> dict:
 
 def verify_database(path: Path) -> dict:
     """SQLite 파일을 메모리 DB로 복구하고 원본 사본과 서명을 비교한다."""
-    with sqlite3.connect(path) as stored:
+    with closing(sqlite3.connect(path)) as stored, stored:
         stored_signature = database_signature(stored)
         restored = sqlite3.connect(":memory:")
         try:
@@ -195,8 +196,8 @@ def backup_database(source: Path, target: Path) -> dict:
     _create_private_file(target)
 
     source_uri = f"{source.resolve().as_uri()}?mode=ro"
-    with sqlite3.connect(source_uri, uri=True, timeout=30) as src:
-        with sqlite3.connect(target) as dst:
+    with closing(sqlite3.connect(source_uri, uri=True, timeout=30)) as src, src:
+        with closing(sqlite3.connect(target)) as dst, dst:
             src.backup(dst)
             dst.commit()
 

@@ -215,3 +215,51 @@ def test_the_new_rule_actually_removes_the_roundtrip_from_totals():
     rules, _ = dq.merge_rules([], dq.fill_rules([_fill_rt()], BARS, detected_at="2026-10-26"))
     kept, dropped = dq.split([_fill_rt()], rules)
     assert kept == [] and dropped[0]["excluded_kind"] == dq.FILL_KIND
+
+
+# ─── 지어낸 청산가 (2026-11-12) ──────────────────────
+#
+# 키움 승인 콜백이 스캔에서 빠진 보유 종목을 **평균단가**에 팔아, 교체 매도가 전부
+# 손익 0%(수수료만 차감)로 기록됐다. 실제 손익이 지워진 거래라 성과에서 뺀다.
+
+
+def _exit_rt(sell_price, *, qty=10, cost=1_001_500.0, buy_at="2026-06-08 13:01:00"):
+    return {"slot": "키움", "ticker": "006800", "name": "미래에셋증권", "qty": qty,
+            "cost": cost, "sell_price": sell_price, "buy_at": buy_at,
+            "sell_at": "2026-06-15 13:30:00", "pnl": -1500.0}
+
+
+def test_an_exit_priced_at_the_average_cost_is_fabricated():
+    """수수료 포함 평균단가(100,150원)와 소수점까지 같은 청산가는 시세가 아니다."""
+    assert dq.fabricated_exit(_exit_rt(100_150.0))
+    assert dq.fabricated_exit(_exit_rt(100_150.004))
+
+
+def test_a_real_quote_near_the_cost_is_not_fabricated():
+    assert dq.fabricated_exit(_exit_rt(100_100.0)) is None
+    assert dq.fabricated_exit(_exit_rt(100_151.0)) is None
+    assert dq.fabricated_exit({"qty": 0, "cost": 0, "sell_price": 0}) is None
+
+
+def test_fabricated_exits_become_exclusion_rules_once_per_buy():
+    rts = [_exit_rt(100_150.0), _exit_rt(100_150.0), _exit_rt(99_000.0, buy_at="2026-07-01 10:00:00")]
+    rules = dq.fabricated_rules(rts, detected_at="2026-11-12")
+    assert len(rules) == 1
+    assert rules[0]["kind"] == dq.FABRICATED_KIND and rules[0]["exclude"] is True
+    assert dq.is_exclusion(rules[0])
+
+
+def test_a_fabricated_exit_overrides_a_label_only_rule(tmp_path):
+    """표시만 하던 건이 지어낸 청산으로 밝혀지면 제외로 바뀌고, 이전 판단은 남는다."""
+    rule = dq.fabricated_rules([_exit_rt(100_150.0)], detected_at="2026-11-12")[0]
+    label = dict(rule, kind="fill_out_of_range", exclude=False, reason="표시만")
+    merged, changes = dq.merge_rules([label], [rule])
+    assert merged[0]["kind"] == dq.FABRICATED_KIND and merged[0]["exclude"] is True
+    assert merged[0]["supersedes"]["kind"] == "fill_out_of_range" and changes
+
+
+def test_saved_rules_stay_private(tmp_path):
+    path = tmp_path / "excluded_trades.json"
+    dq.save_rules([{"slot": "키움", "ticker": "006800", "buy_at": "2026-06-08 13:01"}], path)
+    assert (path.stat().st_mode & 0o777) == 0o600
+    assert len(dq.load_rules(path)) == 1

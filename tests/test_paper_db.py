@@ -55,7 +55,7 @@ def test_ensure_seed_slot_allocations(db):
 
 def test_ensure_seed_idempotent(db):
     """두 번 호출해도 에러 없고 같은 결과."""
-    out1 = pdb.ensure_seed(db_path=db, seed_capital=100_000_000)
+    pdb.ensure_seed(db_path=db, seed_capital=100_000_000)
     out2 = pdb.ensure_seed(db_path=db, seed_capital=999_999_999)  # 다른 값
     # 첫 시드 보존 (UNIQUE name → 두 번째는 무시)
     assert out2["portfolio"]["seed_capital"] == 100_000_000
@@ -438,3 +438,85 @@ class TestPerformanceStats:
         for s in stats:
             if s["slot_name"] != "콴텍":
                 assert s["n_closed"] == 0, f"{s['slot_name']} 슬롯에 영향 없어야"
+
+
+# ─── 원자성 · 시드 가드 (2026-11-12) ─────────────────
+
+
+def _counts(db):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(db)) as con:
+        return (
+            con.execute("SELECT COUNT(*) FROM trades").fetchone()[0],
+            con.execute("SELECT COUNT(*) FROM positions").fetchone()[0],
+            con.execute("SELECT current_capital FROM slots ORDER BY id").fetchone()[0],
+        )
+
+
+def _break_slot_updates(db):
+    """슬롯 현금 UPDATE(매매의 **마지막** 문장)가 실패하게 만든다."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(db)) as con, con:
+        con.execute(
+            "CREATE TRIGGER boom BEFORE UPDATE ON slots "
+            "BEGIN SELECT RAISE(ABORT, 'slot update failed'); END")
+
+
+def test_a_failed_buy_leaves_nothing_behind(seeded):
+    """**거래 행만 남고 현금·포지션은 그대로**인 상태가 생기지 않는다.
+
+    예전에는 문장마다 따로 커밋돼, 마지막 UPDATE가 실패하면 trades INSERT와
+    positions UPSERT가 이미 반영돼 있었다.
+    """
+    import sqlite3
+
+    before = _counts(seeded)
+    _break_slot_updates(seeded)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        pdb.record_buy("콴텍", "005930", "삼성전자", 10, 70_000, db_path=seeded)
+
+    assert _counts(seeded) == before
+
+
+def test_a_failed_sell_leaves_nothing_behind(seeded):
+    import sqlite3
+
+    pdb.record_buy("콴텍", "005930", "삼성전자", 10, 70_000, db_path=seeded)
+    before = _counts(seeded)
+    _break_slot_updates(seeded)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        pdb.record_sell("콴텍", "005930", 10, 71_000, db_path=seeded)
+
+    assert _counts(seeded) == before          # 거래 1건·포지션 1건·현금 그대로
+
+
+def test_ensure_seed_never_pushes_the_allocation_over_100(db, monkeypatch):
+    """정의에 슬롯을 더해도 합계가 100%를 넘으면 만들지 않는다(110% 사고의 경로)."""
+    monkeypatch.setattr(
+        pdb, "SLOT_DEFINITIONS",
+        pdb.SLOT_DEFINITIONS[:3] + (("마이퀀트", 0.05), ("새전략", 0.10)))
+
+    out = pdb.ensure_seed(db_path=db)
+
+    names = [s["name"] for s in out["slots"]]
+    assert "새전략" not in names
+    assert sum(s["allocation_pct"] for s in out["slots"]) <= 1.0 + 1e-9
+
+
+def test_ensure_seed_adds_a_missing_slot_when_it_fits(tmp_path, monkeypatch):
+    """자리가 있으면 빠진 슬롯은 **저장된 포트폴리오 시드** 기준으로 생긴다."""
+    db = tmp_path / "fit.db"
+    monkeypatch.setattr(pdb, "SLOT_DEFINITIONS", (("콴텍", 0.5),))
+    pdb.ensure_seed(db_path=db, seed_capital=100_000_000)
+    monkeypatch.setattr(pdb, "SLOT_DEFINITIONS", (("콴텍", 0.5), ("키움", 0.5)))
+
+    out = pdb.ensure_seed(db_path=db, seed_capital=999)      # 다른 값이 와도 무시
+
+    by_name = {s["name"]: s for s in out["slots"]}
+    assert by_name["키움"]["current_capital"] == 50_000_000

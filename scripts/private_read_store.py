@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
@@ -54,7 +55,7 @@ def list_watchlist_items(
 
     uri = f"{path.as_uri()}?mode=ro"
     try:
-        with sqlite3.connect(uri, uri=True, timeout=2) as con:
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as con, con:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
             rows = con.execute(
@@ -166,7 +167,7 @@ def list_schedule_events(
         + " ORDER BY when_at, id LIMIT ?"
     )
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) as con:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)) as con, con:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
             rows = con.execute(sql, params).fetchall()
@@ -230,7 +231,7 @@ def list_paper_portfolios(
     if not path.is_file():
         raise PrivateReadStoreError("Private paper 저장소를 사용할 수 없습니다.")
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) as con:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)) as con, con:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
             rows = con.execute(
@@ -309,7 +310,7 @@ def list_paper_positions(
     if not path.is_file():
         raise PrivateReadStoreError("Private paper 저장소를 사용할 수 없습니다.")
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) as con:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)) as con, con:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
             rows = con.execute(
@@ -388,7 +389,7 @@ def list_paper_slots(
     if not path.is_file():
         raise PrivateReadStoreError("Private paper 저장소를 사용할 수 없습니다.")
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) as con:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)) as con, con:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
             rows = con.execute(
@@ -476,7 +477,7 @@ def list_paper_trades(
     if not path.is_file():
         raise PrivateReadStoreError("Private paper 저장소를 사용할 수 없습니다.")
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) as con:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)) as con, con:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
             rows = con.execute(
@@ -590,7 +591,7 @@ def list_paper_ipo_records(
     if not path.is_file():
         raise PrivateReadStoreError("Private paper 저장소를 사용할 수 없습니다.")
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) as con:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)) as con, con:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
             rows = con.execute(
@@ -636,7 +637,7 @@ def list_paper_ipo_stats(
     if not path.is_file():
         raise PrivateReadStoreError("Private paper 저장소를 사용할 수 없습니다.")
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) as con:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)) as con, con:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
             rows = con.execute(
@@ -662,7 +663,7 @@ def _paper_analysis_inputs(
     if not path.is_file():
         raise PrivateReadStoreError("Private paper 저장소를 사용할 수 없습니다.")
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) as con:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)) as con, con:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
             portfolio_rows = con.execute(

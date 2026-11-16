@@ -385,3 +385,65 @@ def test_runtime_disables_access_log_to_protect_query_strings():
     project = Path(__file__).resolve().parents[1]
     source = (project / "scripts" / "private_data_api.py").read_text(encoding="utf-8")
     assert "access_log=False" in source
+
+
+# ─── 2026-11-12: 기동·인증·로그 ──────────────────────
+
+
+def test_a_failed_write_gate_starts_the_api_read_only():
+    """쓰기 준비 검사가 실패해도 읽기는 띄운다 — 예전에는 프로세스가 끝났다."""
+    import private_data_api as api
+
+    def stale_backup():
+        raise RuntimeError("newest verified backup is older than 24h")
+
+    bundle, reason = api.load_runtime_bundle_or_lock(stale_backup)
+    assert bundle is None and "older than 24h" in reason
+
+    app = api._create_runtime_app("t" * 48, bundle)
+    paths = {route.path for route in app.routes}
+    assert "/v1/private/watchlist" in paths                       # 읽기는 산다
+    assert not any("/write/" in path for path in paths)           # 쓰기는 없다
+
+
+def test_a_working_write_gate_is_passed_through():
+    import private_data_api as api
+
+    sentinel = object()
+    assert api.load_runtime_bundle_or_lock(lambda: sentinel) == (sentinel, None)
+
+
+def test_a_non_ascii_authorization_header_is_a_401_not_a_500():
+    """`compare_digest(str, str)`은 비ASCII에서 TypeError를 냈다."""
+    import private_data_api as api
+    from starlette.testclient import TestClient
+
+    client = TestClient(api.create_app("t" * 48), raise_server_exceptions=False)
+    response = client.get(
+        "/v1/private/watchlist",
+        headers={"Authorization": "Bearer 한글토큰".encode("utf-8")})
+    assert response.status_code == 401
+
+
+def test_a_store_failure_leaves_a_server_side_trace(caplog):
+    """503의 원인이 서버 로그에 남아야 소비자의 조용한 폴백을 추적할 수 있다."""
+    import logging
+
+    import private_data_api as api
+    from private_read_store import PrivateReadStoreError
+    from starlette.testclient import TestClient
+
+    def broken():
+        try:
+            raise KeyError("ticker")
+        except KeyError as exc:
+            raise PrivateReadStoreError("Private watchlist 형식이 올바르지 않습니다.") from exc
+
+    token = "t" * 48
+    client = TestClient(api.create_app(token, watchlist_reader=broken))
+    with caplog.at_level(logging.ERROR, logger="private_data_api"):
+        response = client.get(
+            "/v1/private/watchlist", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 503
+    assert "/v1/private/watchlist" in caplog.text and "503" in caplog.text
+    assert token not in caplog.text

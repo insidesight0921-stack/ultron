@@ -80,10 +80,24 @@ def _is_executor_none_guard(test, executor_name):
     )
 
 
+# 2026-11-12: telegram_bot의 "executor 없으면 직접, 있으면 Private API" 분기 7벌이
+# 통로 하나(`_paper_write` — `_paper_buy`/`_paper_sell`은 그 얇은 포장)로 합쳐졌다.
+# 호출부는 직접 쓰기 함수를 **통로의 첫 인자로 넘기기만** 하고, executor 판단은 통로가
+# 한다. 그래서 통로에 넘긴 참조는 보호된 것으로 본다. 통로 자체가 executor가 있을 때
+# 직접 쓰기에 닿지 않는다는 것은 `test_paper_write_gateway.py`가 실행으로 확인한다.
+_WRITE_GATEWAYS = {"_paper_write", "_paper_buy", "_paper_sell"}
+
+
 def _unguarded_direct_calls(function, executor_name):
     found = []
 
     def walk(node, guarded=False):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in _WRITE_GATEWAYS and node.args):
+            walk(node.args[0], True)
+            for child in list(node.args[1:]) + [kw.value for kw in node.keywords]:
+                walk(child, guarded)
+            return
         if isinstance(node, ast.If):
             direct_fallback = _is_executor_none_guard(node.test, executor_name)
             for child in node.body:
@@ -162,14 +176,11 @@ def test_inventory_assigns_single_future_db_writer_and_retires_cli_direct_path()
     cli = next(policy for policy in PAPER_DIRECT_WRITER_INVENTORY if policy.key == "operator-cli")
     assert cli.target_owner == "none"
     assert cli.target_mode == "retire-direct-rollback-only"
-    rehearsal = next(
-        policy
+    # 2026-11-12: backup-clone 리허설 도구는 archive로 보관돼 목록에서 빠졌다.
+    assert not any(
+        policy.key == "verified-backup-clone-rehearsal"
         for policy in PAPER_DIRECT_WRITER_INVENTORY
-        if policy.key == "verified-backup-clone-rehearsal"
     )
-    assert rehearsal.target_owner == "none"
-    assert rehearsal.target_mode == "verified-backup-clone-only"
-    assert rehearsal.approval_mode == "isolated-rehearsal"
     intraday = next(
         policy for policy in PAPER_DIRECT_WRITER_INVENTORY if policy.key == "telegram-intraday"
     )

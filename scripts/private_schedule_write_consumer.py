@@ -2,11 +2,9 @@
 """Default-disabled, chat-scoped schedule consumer for Private API writes."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from private_data_api_client import PrivateDataClient
 from private_schedule_write_contract import validate_schedule_write_intent
-from private_write_readiness import require_private_write_activation_permit
+from private_write_consumer import ApprovalWriteExecutor, WriteExecutionResult
 from telegram_write_identity import (
     TelegramWriteIdentity,
     validate_schedule_write_identity,
@@ -31,18 +29,20 @@ class ScheduleTerminalState(ScheduleConsumerError):
         self.state = state
 
 
-@dataclass(frozen=True)
-class ScheduleExecutionResult:
-    operation: str
-    state: str
-    result: dict[str, object]
-    replayed: bool
-    request_id: str
-    approval_id: str
+class ScheduleExecutionResult(WriteExecutionResult):
+    pass
 
 
-class ScheduleWriteExecutor:
+class ScheduleWriteExecutor(ApprovalWriteExecutor):
     """Compose chat scope, identity, preflight, approval, and one-time apply."""
+
+    noun = "schedule write"
+    approval_noun = "schedule write"
+    error_cls = ScheduleConsumerError
+    disabled_cls = ScheduleConsumerDisabled
+    terminal_cls = ScheduleTerminalState
+    result_cls = ScheduleExecutionResult
+    client_noun = "schedule_write"
 
     def __init__(
         self,
@@ -51,26 +51,9 @@ class ScheduleWriteExecutor:
         enabled: bool = False,
         write_activation_permit=None,
     ) -> None:
-        self.client = client
-        self.enabled = bool(enabled)
-        if self.enabled:
-            client_permit = require_private_write_activation_permit(
-                getattr(client, "write_activation_permit", None)
-            )
-            self.write_activation_permit = require_private_write_activation_permit(
-                write_activation_permit,
-                matching_permit=client_permit,
-            )
-        elif write_activation_permit is not None:
-            raise ValueError("write activation permit requires enabled executor")
-        else:
-            self.write_activation_permit = None
-
-    def _require_enabled(self) -> None:
-        if not self.enabled:
-            raise ScheduleConsumerDisabled("schedule write executor is disabled")
-        if not bool(getattr(self.client, "writes_enabled", False)):
-            raise ScheduleConsumerDisabled("Private write client is disabled")
+        self.write_activation_permit = self._activate(
+            client, enabled=enabled, permit=write_activation_permit
+        )
 
     def require_ready(self, *, user_approved: bool) -> None:
         self._require_enabled()
@@ -104,24 +87,6 @@ class ScheduleWriteExecutor:
                 payload[key] = value
         return payload
 
-    @staticmethod
-    def _completed(
-        record: dict[str, object],
-        *,
-        replayed: bool,
-    ) -> ScheduleExecutionResult:
-        result = record.get("result")
-        if record.get("state") != "applied" or not isinstance(result, dict):
-            raise ScheduleConsumerError("schedule write did not produce an applied result")
-        return ScheduleExecutionResult(
-            operation=str(record["operation"]),
-            state="applied",
-            result=dict(result),
-            replayed=replayed,
-            request_id=str(record["request_id"]),
-            approval_id=str(record["approval_id"]),
-        )
-
     def execute(
         self,
         *,
@@ -141,6 +106,7 @@ class ScheduleWriteExecutor:
         self.require_ready(user_approved=user_approved)
         action_n = str(action or "").strip().lower()
         identity = validate_schedule_write_identity(identity, action=action_n)
+        # 네트워크에 나가기 전에 chat 범위와 payload를 계약으로 먼저 검증·정규화한다.
         bound = validate_schedule_write_intent(
             operation=identity.operation,
             chat_id=chat_id,
@@ -160,48 +126,9 @@ class ScheduleWriteExecutor:
                 pre_notify_minutes=pre_notify_minutes,
             ),
         )
-        identity_args = {
-            "operation": identity.operation,
-            "chat_id": bound.chat_id,
-            "request_id": identity.request_id,
-            "approval_id": identity.approval_id,
-            "idempotency_key": identity.idempotency_key,
-        }
-        preflight = self.client.preflight_schedule_write(**identity_args)
-        existed = bool(preflight["exists"])
-        state = preflight["state"]
-        if state == "applied":
-            return self._completed(preflight, replayed=True)
-        if state in {"rejected", "expired"}:
-            raise ScheduleTerminalState(str(state))
-
-        submitted = self.client.submit_schedule_write(
-            **identity_args,
-            expected_version=int(preflight["expected_version"]),
+        return self._run_protocol(
+            operation=identity.operation,
+            identity=identity,
             payload=bound.intent.payload,
-        )
-        state = submitted["state"]
-        if state == "applied":
-            return self._completed(submitted, replayed=True)
-        if state in {"rejected", "expired"}:
-            raise ScheduleTerminalState(str(state))
-
-        if state == "pending":
-            approved = self.client.approve_schedule_write(
-                chat_id=bound.chat_id,
-                request_id=identity.request_id,
-                approval_id=identity.approval_id,
-            )
-            state = approved["state"]
-        if state != "approved":
-            raise ScheduleConsumerError("schedule write approval state is invalid")
-
-        applied = self.client.apply_schedule_write(
-            chat_id=bound.chat_id,
-            request_id=identity.request_id,
-            approval_id=identity.approval_id,
-        )
-        return self._completed(
-            applied,
-            replayed=existed or bool(submitted["replayed"]),
+            scope={"chat_id": bound.chat_id},
         )

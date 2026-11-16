@@ -74,7 +74,10 @@ def test_a_failed_state_write_is_reported_not_swallowed():
 
 
 def test_both_buy_paths_check_the_over_target_block():
-    assert BOT.count("_equity_block_line(") >= 3      # 정의 1 + 호출 2
+    # 2026-11-12: 키움·콴텍 승인 콜백의 실행 흐름이 `rebalance_exec.run_approval` 한 벌로 합쳐졌다 — 관문도 한 곳이다.
+    assert BOT.count("_equity_block_line(") >= 2      # 정의 1 + 흐름에 넘기는 곳 1
+    flow = (SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8")
+    assert flow.count("deps.equity_block_line(budget)") == 1
 
 
 def test_the_block_message_distinguishes_over_target_from_no_cash():
@@ -86,8 +89,11 @@ def test_the_block_message_distinguishes_over_target_from_no_cash():
 
 def test_the_block_clears_new_names_but_not_positions():
     """초과 시 신규만 비운다 — 보유 청산 코드가 붙으면 안 된다."""
-    code = _code_only(BOT)
-    assert "new_results = [ ]" in code and "new_recs = [ ]" in code
+    # 2026-11-12: 관문은 rebalance_exec의 공용 흐름에 있다 — 후보 목록만 비운다.
+    flow = (SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8")
+    gate = flow[flow.index("over = deps.equity_block_line(budget)"):][:200]
+    assert "candidates = []" in gate
+    assert "paper_sell" not in gate
 
 
 # ─── 등록 ────────────────────────────────────────────

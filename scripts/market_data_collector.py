@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import io
 import json
 import logging
 import math
@@ -16,6 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
+import fetch_guard
 from shareable_store import normalize_exchange_market, normalize_market, normalize_ticker
 from storage_paths import PATHS
 
@@ -32,11 +32,39 @@ class MarketCollectionError(RuntimeError):
 
 @contextlib.contextmanager
 def _quiet_external_library_output():
-    """Prevent third-party clients from printing account identifiers to logs."""
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
-        io.StringIO()
-    ):
+    """Prevent third-party clients from printing account identifiers to logs.
+
+    구현은 `fetch_guard.quiet_output`으로 옮겼다(2026-11-12). 예전의
+    `redirect_stdout`은 `sys.stdout`을 프로세스 전체에서 바꿔서, 시간 제한으로
+    버려진 스레드가 그것을 쥔 채 남으면 수집기 요약 출력까지 사라진다.
+    """
+    with fetch_guard.quiet_output():
         yield
+
+
+# 외부 호출의 시간 제한(초). **평소 수집 전체가 40초 안에 끝난다**(2026-11-11 실측:
+# KOSPI 6초 · VKOSPI 14초 · ticker map 10초). 빠르게 끊으려는 값이 아니라
+# 「반드시 끝나게」 하려는 값이다 — FDR·pykrx에는 자체 시간 제한이 없어, 응답 없는
+# 상류 하나가 16:20 수집 전체(와 그 뒤의 데이터셋)를 붙잡을 수 있었다.
+FETCH_TIMEOUTS = {
+    "index": 90.0, "ohlcv": 20.0, "ticker_map": 300.0,
+    "fundamental": 120.0, "market_cap": 120.0, "universe": 180.0, "flow": 240.0,
+}
+
+
+def _guarded(source: str, fn: Callable[..., Any], *args: Any,
+             timeout: float, retries: int = 0) -> Any:
+    """외부 호출 한 번을 `fetch_guard`로 감싼다.
+
+    시간 초과·예외는 **이유가 담긴** `MarketCollectionError`로 올리고(상태가
+    메시지 앞에 붙는다: `fdr:KS11 timeout: …`), 빈 응답은 값 그대로 돌려준다 —
+    빈 프레임을 어떻게 볼지는 기존 호출부가 이미 정해 두었다(휴장일은 건너뛴다).
+    stdout·stderr는 그 호출 스레드에 한해 버린다(pykrx 로그인 ID).
+    """
+    got = fetch_guard.guarded_fetch(source, fn, *args, timeout=timeout, retries=retries)
+    if got.failed:
+        raise MarketCollectionError(f"{source} {got.status}: {got.detail}") from got.error
+    return got.value
 
 
 def normalize_index_name(index_name: str) -> str:
@@ -59,7 +87,8 @@ def _fetch_index_frame(start: str, end: str, index_name: str):
     if index_name == "KOSPI":
         import FinanceDataReader as fdr
 
-        frame = fdr.DataReader("KS11", start, end)
+        frame = _guarded("fdr:KS11", fdr.DataReader, "KS11", start, end,
+                         timeout=FETCH_TIMEOUTS["index"], retries=1)
         return fill_kospi_tail(frame, end)
     if index_name == "VKOSPI":
         return _fetch_vkospi_frame(start, end)
@@ -225,9 +254,10 @@ def collect_flow_daily(days: int = FLOW_DAILY_DAYS,
         backfill = collect_history.backfill_flow
     # pykrx의 KRX 로그인은 **계정 ID를 stdout에 찍는다**(첫 실행에서 확인:
     # "로그인 ID: …"). 매일 로그에 남길 값이 아니다 — 다른 외부 클라이언트와
-    # 같은 이유로 조용히 돌린다.
-    with _quiet_external_library_output():
-        got = backfill(int(days))
+    # 같은 이유로 조용히 돌린다. 시간 제한도 같이 건다(pykrx에는 없다).
+    got = _guarded("pykrx:flow", backfill, int(days), timeout=FETCH_TIMEOUTS["flow"])
+    if not got:
+        raise MarketCollectionError("외국인 순매수 소급 결과가 비었습니다.")
     first, last = (got.get("range") or (None, None))
     return {"dataset": "flow", "name": "foreign_net", "as_of": datetime.now().strftime("%Y%m%d"),
             "rows": got.get("n"), "last": last,
@@ -288,7 +318,11 @@ def warn_if_stale(summary: dict[str, Any],
 def _fetch_ohlcv_frame(ticker: str, start: str, end: str):
     import FinanceDataReader as fdr
 
-    return fdr.DataReader(ticker, start, end)
+    # 종목 하나의 실패·시간 초과는 그 종목만 건너뛴다(부르는 쪽이 종목별로 받는다).
+    # source를 종목별로 나누지 않는다 — 상류가 멈추면 버려진 호출이 한 곳에 세어져
+    # `fetch_guard.MAX_ABANDONED` 뒤로는 새 호출을 시작하지 않는다.
+    return _guarded("fdr:ohlcv", fdr.DataReader, ticker, start, end,
+                    timeout=FETCH_TIMEOUTS["ohlcv"])
 
 
 def fetch_ticker_map_data(
@@ -301,19 +335,24 @@ def fetch_ticker_map_data(
     if fetcher is not None:
         raw = fetcher(as_of_n)
     else:
-        try:
-            with _quiet_external_library_output():
-                from pykrx import stock
+        def _pull() -> dict[str, str]:
+            from pykrx import stock
 
-                raw = {}
-                for market in EXCHANGE_MARKETS:
-                    for ticker in stock.get_market_ticker_list(as_of_n, market=market):
-                        try:
-                            raw[str(ticker)] = str(stock.get_market_ticker_name(ticker))
-                        except Exception:
-                            continue
+            out: dict[str, str] = {}
+            for market in EXCHANGE_MARKETS:
+                for ticker in stock.get_market_ticker_list(as_of_n, market=market):
+                    try:
+                        out[str(ticker)] = str(stock.get_market_ticker_name(ticker))
+                    except Exception:
+                        continue
+            return out
+
+        try:
+            raw = _guarded("pykrx:ticker_map", _pull,
+                           timeout=FETCH_TIMEOUTS["ticker_map"])
         except Exception as exc:
-            raise MarketCollectionError("ticker map 외부 수집에 실패했습니다.") from exc
+            raise MarketCollectionError(
+                f"ticker map 외부 수집에 실패했습니다. ({exc})") from exc
 
     clean: dict[str, str] = {}
     for ticker, name in (raw or {}).items():
@@ -376,15 +415,17 @@ def fetch_fundamental_data(
     if fetcher is not None:
         frame = fetcher(as_of_n, market_n)
     else:
-        try:
-            with _quiet_external_library_output():
-                from pykrx import stock
+        def _pull() -> Any:
+            from pykrx import stock
 
-                frame = stock.get_market_fundamental_by_ticker(
-                    as_of_n, market=market_n
-                )
+            return stock.get_market_fundamental_by_ticker(as_of_n, market=market_n)
+
+        try:
+            frame = _guarded("pykrx:fundamental", _pull,
+                             timeout=FETCH_TIMEOUTS["fundamental"], retries=1)
         except Exception as exc:
-            raise MarketCollectionError("fundamental 외부 수집에 실패했습니다.") from exc
+            raise MarketCollectionError(
+                f"fundamental 외부 수집에 실패했습니다. ({exc})") from exc
     if frame is None or not hasattr(frame, "index") or len(frame) == 0:
         return {}
 
@@ -418,13 +459,17 @@ def fetch_market_cap_data(
     if fetcher is not None:
         frame = fetcher(as_of_n, market_n)
     else:
-        try:
-            with _quiet_external_library_output():
-                from pykrx import stock
+        def _pull() -> Any:
+            from pykrx import stock
 
-                frame = stock.get_market_cap_by_ticker(as_of_n, market=market_n)
+            return stock.get_market_cap_by_ticker(as_of_n, market=market_n)
+
+        try:
+            frame = _guarded("pykrx:market_cap", _pull,
+                             timeout=FETCH_TIMEOUTS["market_cap"], retries=1)
         except Exception as exc:
-            raise MarketCollectionError("시가총액 외부 수집에 실패했습니다.") from exc
+            raise MarketCollectionError(
+                f"시가총액 외부 수집에 실패했습니다. ({exc})") from exc
     if frame is None or not hasattr(frame, "index") or len(frame) == 0:
         return {}
 
@@ -563,7 +608,7 @@ def fetch_universe_data(
     if fetcher is not None:
         raw = fetcher(market_n, as_of_n)
     else:
-        with _quiet_external_library_output():
+        def _pull() -> list[tuple[str, str]]:
             from pykrx import stock
 
             codes = {"KOSPI200": "1028", "KOSDAQ150": "2203"}
@@ -573,13 +618,16 @@ def fetch_universe_data(
                 kospi = set(stock.get_index_portfolio_deposit_file(codes["KOSPI200"], as_of_n))
                 kosdaq = set(stock.get_index_portfolio_deposit_file(codes["KOSDAQ150"], as_of_n))
                 tickers = sorted(kospi | kosdaq)
-            raw = []
+            out = []
             for ticker in tickers:
                 try:
                     name = stock.get_market_ticker_name(ticker)
                 except Exception:
                     name = str(ticker)
-                raw.append((str(ticker), str(name)))
+                out.append((str(ticker), str(name)))
+            return out
+
+        raw = _guarded("pykrx:universe", _pull, timeout=FETCH_TIMEOUTS["universe"])
 
     instruments: list[tuple[str, str]] = []
     for ticker, name in raw or []:
@@ -678,9 +726,13 @@ def frame_to_ohlcv_payload(frame: Any, *, ticker: str, as_of: str) -> dict[str, 
             series[field].append(value)
     if not series["date"]:
         raise MarketCollectionError("유효한 OHLCV 시계열이 없습니다.")
+    # **`as_of`는 요청일이고 `last_obs`가 마지막 봉이다(2026-11-12).** 상류가 멈춰도
+    # 요청일은 오늘이라, as_of만 본 읽는 쪽이 3주 묵은 시계열로 12-1 모멘텀
+    # (iloc[-22], iloc[-253])과 「현재가」를 냈다. 신선도는 last_obs로 판정한다.
     return {
         "ticker": ticker_n,
         "as_of": as_of_n,
+        "last_obs": series["date"][-1],
         "series": series,
     }
 
@@ -710,9 +762,14 @@ def write_ohlcv_payload_cache(
     destination = Path(ohlcv_dir)
     destination.mkdir(parents=True, exist_ok=True)
     target = destination / f"{ticker_n}_{as_of_n}.json"
+    # 파일명은 요청일(캐시 키)이다. 마지막 봉 날짜를 파일 안에 따로 적는다 —
+    # 읽는 쪽(shareable_store 등)은 목록형 필드만 고르므로 이 키를 무시한다.
+    document: dict[str, Any] = dict(series)
+    if series.get("date"):
+        document["last_obs"] = str(series["date"][-1])
     temporary = target.with_suffix(".json.tmp")
     temporary.write_text(
-        json.dumps(series, ensure_ascii=False, separators=(",", ":")),
+        json.dumps(document, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8",
     )
     temporary.replace(target)
@@ -898,7 +955,19 @@ def collect_all_public(
     cache_dir = root_path / "cache"
     summaries: list[dict[str, Any]] = []
 
-    for payload in collect_all(root=root_path):
+    # **지수 수집 실패도 나머지를 막지 않는다.** 예전에는 이 한 줄만 try 밖에 있어,
+    # KOSPI 지수 소스가 예외를 내면 그날 flow·VIX·ticker map·factors·universe가
+    # 전부 수집되지 않았다(함수 문서는 "isolating failures by dataset"이었다).
+    # 실패는 `status: error` 행으로 남기고, `main`이 그 행을 보고 종료 코드를 1로
+    # 낸다 — 조용히 넘어가면 운영 감시(launchd 종료 코드)가 못 본다.
+    try:
+        index_payloads = collect_all(root=root_path)
+    except Exception as exc:
+        log.error("지수 수집 실패 — 나머지 데이터셋은 계속 수집한다: %s", exc)
+        summaries.append({"dataset": "indices", "status": "error",
+                          "detail": f"{type(exc).__name__}: {str(exc)[:200]}"})
+        index_payloads = []
+    for payload in index_payloads:
         summary = index_summary(payload)
         warn_if_stale(summary)
         summaries.append(summary)
@@ -1011,7 +1080,8 @@ def main() -> int:
         for summary in summaries:
             warn_if_stale(summary)
     print(json.dumps(summaries, ensure_ascii=False))
-    return 0
+    # 격리한 실패가 있으면 0으로 끝내지 않는다(위 `collect_all_public` 주석).
+    return 1 if any(row.get("status") == "error" for row in summaries) else 0
 
 
 if __name__ == "__main__":

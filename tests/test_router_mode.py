@@ -130,7 +130,6 @@ def test_route_watchlist_missing_target_asks_user(monkeypatch):
 
 def _fake_ollama(payload_dict, monkeypatch):
     """ollama가 반환할 JSON을 미리 set."""
-    body = json.dumps(payload_dict).encode("utf-8")
 
     class FakeResp:
         def __init__(self, body):
@@ -702,3 +701,108 @@ def test_the_gate_rejects_leftover_sentence_fragments():
 def test_the_gate_accepts_ordinary_names():
     for name in ("삼성전자", "LS ELECTRIC", "TIGER 미국달러SOFR금리액티브(합성)"):
         assert router._plausible_stock_name(name) is True, name
+
+
+# ─── 결정론 가로채기의 오분기 (2026-11-12) ───────────
+#
+# LLM 앞의 정규식 단락은 빠르지만, 한 단어로 걸면 엉뚱한 요청을 삼킨다. 기존 음성
+# 사례에는 아래 문장이 없었다 — 그래서 넓은 정규식이 그대로 통과했다.
+
+
+@pytest.mark.parametrize("q", [
+    "내 포트폴리오 리스크 관리 원칙이 뭐야?",      # '포트'폴리오
+    "삼성전자 리포트 내용 메모해줘",                # 리'포트'
+    "회사 주소 변경된 거 메모해줘",                 # 접속 주소가 아니다
+    "주소 체계 원칙 정리해줘",
+])
+def test_access_intercept_needs_more_than_one_syllable(q):
+    assert router._detect_system_info(q) != {"topic": "access"}
+
+
+@pytest.mark.parametrize("q", [
+    "paper 주소 뭐야", "내 로컬 사이트 주소 줘봐", "웹 UI 주소 알려줘",
+    "페이퍼 사이트 링크 줘", "paper ui 포트 번호 뭐야", "접속 정보 알려줘",
+])
+def test_access_intercept_still_catches_real_requests(q):
+    assert router._detect_system_info(q) == {"topic": "access"}
+
+
+@pytest.mark.parametrize("q", [
+    "내일 오전 10시 팀 브리핑 일정 잡아줘",
+    "이 뉴스 내용 메모해줘: 금리 동결",
+    "뉴스 브리핑 회의 잡아줘",
+])
+def test_news_intercept_leaves_schedule_and_memo_requests_alone(q):
+    assert not router._detect_news(q)
+
+
+@pytest.mark.parametrize("q", [
+    "이번주 스케줄 알려줘",              # 일정이지 자동작업 목록이 아니다
+    "병원 예약 3번 취소해줘",            # **자동작업 #3 삭제**로 가면 안 된다
+    "스케줄 2번 삭제해줘",
+    "예약 1 취소",
+])
+def test_action_schedule_intercept_does_not_swallow_calendar_requests(q):
+    assert router._detect_action_schedule(q) is None
+
+
+@pytest.mark.parametrize("q,expected", [
+    ("자동작업 2 삭제해줘", {"op": "delete", "id": 2}),
+    ("자동 작업 3번 중지", {"op": "disable", "id": 3}),
+    ("예약 작업 1번 취소해줘", {"op": "delete", "id": 1}),
+    ("작업 4번 지워", {"op": "delete", "id": 4}),
+    ("봇 스케줄 목록 보여줘", {"op": "list"}),
+])
+def test_action_schedule_intercept_still_handles_explicit_job_requests(q, expected):
+    assert router._detect_action_schedule(q) == expected
+
+
+def test_an_impossible_time_is_not_registered():
+    """형식만 보면 "25:00"도 등록 완료가 나가고 영영 실행되지 않는다."""
+    base = {"op": "add", "action": "news", "freq": "daily"}
+    assert router._validate_action_schedule({**base, "time": "25:00"}) is None
+    assert router._validate_action_schedule({**base, "time": "12:60"}) is None
+    assert router._validate_action_schedule({**base, "time": "08:00"})["time"] == "08:00"
+
+
+# ─── LLM 출력의 모양이 틀렸을 때 (2026-11-12) ────────
+
+
+class _FakeResponse:
+    def __init__(self, content):
+        self._body = json.dumps({"message": {"content": content}}).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self._body
+
+
+@pytest.mark.parametrize("content", [
+    '{"tool": "knowledge_bot", "args": "손절 원칙", "mode": "fast"}',     # args가 문자열
+    '{"tool": ["knowledge_bot"], "args": {}, "mode": "fast"}',            # tool이 목록
+    '{"tool": {"name": "x"}, "args": {}}',                                # tool이 객체
+    '{"tool": "knowledge_bot", "args": {"query": "x"}, "mode": 3}',       # mode가 숫자
+    '["knowledge_bot"]',                                                  # 객체가 아님
+    '"knowledge_bot"',
+])
+def test_a_misshapen_llm_answer_falls_back_instead_of_raising(monkeypatch, content):
+    """JSON은 맞는데 모양이 다른 출력에서 예외가 나 '라우팅 실패'로 끝났다."""
+    monkeypatch.setattr(router, "urlopen", lambda *a, **k: _FakeResponse(content))
+    out = router.route("손절 원칙이 뭐였지")
+    assert out["tool"] == "knowledge_bot"
+    assert isinstance(out["args"], dict) and out["mode"] in router.VALID_MODES
+
+
+def test_a_dead_router_is_marked_as_such(monkeypatch):
+    """모델이 죽은 것과 '지식 질문으로 판단한 것'은 다르다."""
+    def boom(*a, **k):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(router, "urlopen", boom)
+    out = router.route("내일 오후 3시 치과 예약 잡아줘")
+    assert out["tool"] == "knowledge_bot" and out.get("router_failed") is True

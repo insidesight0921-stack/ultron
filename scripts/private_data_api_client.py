@@ -7,12 +7,14 @@ import math
 import os
 import re
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from private_paper_write_contract import (
     PAPER_TRADE_OPERATIONS,
@@ -79,7 +81,10 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-_NO_REDIRECT_OPENER = build_opener(_NoRedirect()).open
+# **프록시를 쓰지 않는다.** `build_opener`는 기본으로 ProxyHandler를 넣는다 — 시스템
+# HTTP 프록시나 `http_proxy`가 잡혀 있으면 `Authorization: Bearer …`가 붙은
+# 127.0.0.1:8091 요청이 그 프록시로 나간다(기본 예외 목록에 127.0.0.1은 없다).
+_NO_REDIRECT_OPENER = build_opener(ProxyHandler({}), _NoRedirect()).open
 
 
 def private_api_enabled() -> bool:
@@ -116,6 +121,61 @@ def validate_client_token(token: str) -> str:
     if len(value) < 32 or any(character.isspace() for character in value):
         raise ValueError("Private API token 설정이 올바르지 않습니다.")
     return value
+
+
+@dataclass(frozen=True)
+class _WriteDomain:
+    """쓰기 도메인 하나가 나머지와 다른 점 전부."""
+
+    path: str
+    operations: frozenset[str]
+    operation_error: str
+    label: str = "Private write"
+    preflight_label: str = "Private preflight"
+    scope_header: str | None = None
+    normalize: Callable[[object], object] | None = None
+    paper: bool = False
+
+    def normalize_scope(self, scope: object) -> object:
+        return None if self.normalize is None else self.normalize(scope)
+
+    def scope_headers(self, scope: object) -> dict[str, str]:
+        return {} if self.scope_header is None else {self.scope_header: str(scope)}
+
+    def require_result_scope(self, result: dict[str, object], scope: object) -> None:
+        # Paper만 결과 본문에 slot_id가 있어, 다른 슬롯의 결과가 돌아오면 거부한다.
+        if self.paper:
+            _require_paper_result_scope(result, scope)
+
+
+_WATCHLIST = _WriteDomain(
+    path="/v1/private/watchlist/write",
+    operations=_WATCHLIST_WRITE_OPERATIONS,
+    operation_error="watchlist write operation만 허용합니다.",
+)
+_SCHEDULE = _WriteDomain(
+    path="/v1/private/schedule/write",
+    operations=SCHEDULE_WRITE_OPERATIONS,
+    operation_error="schedule write operation만 허용합니다.",
+    scope_header="X-AI-Agent-Chat-ID",
+    normalize=normalize_schedule_chat_id,
+)
+_PAPER = _WriteDomain(
+    path="/v1/private/paper/write",
+    operations=PAPER_TRADE_OPERATIONS,
+    operation_error="Paper trade write operation만 허용합니다.",
+    label="Private Paper",
+    preflight_label="Private Paper preflight",
+    scope_header="X-AI-Agent-Paper-Slot-ID",
+    normalize=normalize_paper_slot_id,
+    paper=True,
+)
+# 전이 action → (허용되는 응답 상태, 오류 문구의 단어)
+_TRANSITION_RESULTS = {
+    "approve": (frozenset({"approved", "applied"}), "승인"),
+    "reject": (frozenset({"rejected"}), "거부"),
+    "apply": (frozenset({"applied"}), "적용"),
+}
 
 
 class PrivateDataClient:
@@ -255,6 +315,120 @@ class PrivateDataClient:
         if not self.paper_writes_enabled:
             raise PrivateAPIWriteDisabled("Private Paper 쓰기 클라이언트가 비활성 상태입니다.")
 
+    def _require_domain_enabled(self, domain: _WriteDomain) -> None:
+        if domain.paper:
+            self._require_paper_writes_enabled()
+        else:
+            self._require_writes_enabled()
+
+    # ── 쓰기 프로토콜(도메인 공통) ──────────────────────────────
+    #
+    # 2026-11-12까지 watchlist·schedule·paper가 submit/preflight/transition/approve/
+    # reject/apply를 각각 복사해 갖고 있었다(430줄). 다른 것은 `_WriteDomain`에 적힌
+    # 다섯 가지(경로·허용 operation·범위 헤더·오류 문구·활성화 플래그)뿐이다.
+    # 공개 메서드 이름·인자·검증 순서·오류 문구는 그대로다.
+
+    def _submit_write(
+        self,
+        domain: _WriteDomain,
+        intent,
+        scope: str | int | None,
+    ) -> dict[str, object]:
+        response = self._post_json(
+            f"{domain.path}/intents",
+            body={
+                "operation": intent.operation,
+                "expected_version": intent.expected_version,
+                "payload": intent.payload,
+            },
+            headers={
+                "Idempotency-Key": intent.idempotency_key,
+                "X-Request-ID": intent.request_id,
+                "X-Approval-ID": intent.approval_id,
+                **domain.scope_headers(scope),
+            },
+        )
+        result = _validate_write_response(response, allowed_operations=domain.operations)
+        _require_write_identity(result, intent.request_id, intent.approval_id)
+        if result["operation"] != intent.operation:
+            raise PrivateAPIError(f"{domain.label} operation 응답이 일치하지 않습니다.")
+        if result["expected_version"] != intent.expected_version:
+            raise PrivateAPIError(f"{domain.label} version 응답이 일치하지 않습니다.")
+        domain.require_result_scope(result, scope)
+        return result
+
+    def _preflight_write(
+        self,
+        domain: _WriteDomain,
+        *,
+        operation: str,
+        scope: object,
+        request_id: str,
+        approval_id: str,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        self._require_domain_enabled(domain)
+        operation_n = str(operation or "").strip()
+        if operation_n not in domain.operations:
+            raise ValueError(domain.operation_error)
+        scope_n = domain.normalize_scope(scope)
+        request_id_n = _normalize_uuid(request_id, field="request_id")
+        approval_id_n = _normalize_uuid(approval_id, field="approval_id")
+        idempotency_key_n = normalize_idempotency_key(idempotency_key)
+        response = self._post_json(
+            f"{domain.path}/preflight",
+            body=None,
+            headers={
+                "X-Write-Operation": operation_n,
+                "Idempotency-Key": idempotency_key_n,
+                "X-Request-ID": request_id_n,
+                "X-Approval-ID": approval_id_n,
+                **domain.scope_headers(scope_n),
+            },
+        )
+        result = _validate_preflight_response(
+            response, allowed_operations=domain.operations
+        )
+        _require_write_identity(result, request_id_n, approval_id_n)
+        if result["operation"] != operation_n:
+            raise PrivateAPIError(
+                f"{domain.preflight_label} operation 응답이 일치하지 않습니다."
+            )
+        domain.require_result_scope(result, scope_n)
+        return result
+
+    def _transition_write(
+        self,
+        domain: _WriteDomain,
+        action: str,
+        *,
+        scope: object,
+        request_id: str,
+        approval_id: str,
+    ) -> dict[str, object]:
+        self._require_domain_enabled(domain)
+        scope_n = domain.normalize_scope(scope)
+        request_id_n = _normalize_uuid(request_id, field="request_id")
+        approval_id_n = _normalize_uuid(approval_id, field="approval_id")
+        response = self._post_json(
+            f"{domain.path}/approvals/{action}",
+            body=None,
+            headers={
+                "X-Request-ID": request_id_n,
+                "X-Approval-ID": approval_id_n,
+                **domain.scope_headers(scope_n),
+            },
+        )
+        result = _validate_write_response(response, allowed_operations=domain.operations)
+        _require_write_identity(result, request_id_n, approval_id_n)
+        domain.require_result_scope(result, scope_n)
+        allowed_states, word = _TRANSITION_RESULTS[action]
+        if result["state"] not in allowed_states:
+            raise PrivateAPIError(f"{domain.label} {word} 응답 상태가 올바르지 않습니다.")
+        return result
+
+    # ── watchlist ──
+
     def submit_watchlist_write(
         self,
         *,
@@ -275,27 +449,8 @@ class PrivateDataClient:
             payload=payload,
         )
         if intent.operation not in _WATCHLIST_WRITE_OPERATIONS:
-            raise ValueError("watchlist write operation만 허용합니다.")
-        response = self._post_json(
-            "/v1/private/watchlist/write/intents",
-            body={
-                "operation": intent.operation,
-                "expected_version": intent.expected_version,
-                "payload": intent.payload,
-            },
-            headers={
-                "Idempotency-Key": intent.idempotency_key,
-                "X-Request-ID": intent.request_id,
-                "X-Approval-ID": intent.approval_id,
-            },
-        )
-        result = _validate_write_response(response)
-        _require_write_identity(result, intent.request_id, intent.approval_id)
-        if result["operation"] != intent.operation:
-            raise PrivateAPIError("Private write operation 응답이 일치하지 않습니다.")
-        if result["expected_version"] != intent.expected_version:
-            raise PrivateAPIError("Private write version 응답이 일치하지 않습니다.")
-        return result
+            raise ValueError(_WATCHLIST.operation_error)
+        return self._submit_write(_WATCHLIST, intent, None)
 
     def preflight_watchlist_write(
         self,
@@ -305,80 +460,31 @@ class PrivateDataClient:
         approval_id: str,
         idempotency_key: str,
     ) -> dict[str, object]:
-        self._require_writes_enabled()
-        operation_n = str(operation or "").strip()
-        if operation_n not in _WATCHLIST_WRITE_OPERATIONS:
-            raise ValueError("watchlist write operation만 허용합니다.")
-        request_id_n = _normalize_uuid(request_id, field="request_id")
-        approval_id_n = _normalize_uuid(approval_id, field="approval_id")
-        idempotency_key_n = normalize_idempotency_key(idempotency_key)
-        response = self._post_json(
-            "/v1/private/watchlist/write/preflight",
-            body=None,
-            headers={
-                "X-Write-Operation": operation_n,
-                "Idempotency-Key": idempotency_key_n,
-                "X-Request-ID": request_id_n,
-                "X-Approval-ID": approval_id_n,
-            },
+        return self._preflight_write(
+            _WATCHLIST,
+            operation=operation,
+            scope=None,
+            request_id=request_id,
+            approval_id=approval_id,
+            idempotency_key=idempotency_key,
         )
-        result = _validate_preflight_response(response)
-        _require_write_identity(result, request_id_n, approval_id_n)
-        if result["operation"] != operation_n:
-            raise PrivateAPIError("Private preflight operation 응답이 일치하지 않습니다.")
-        return result
-
-    def _transition_watchlist_write(
-        self,
-        action: str,
-        *,
-        request_id: str,
-        approval_id: str,
-    ) -> dict[str, object]:
-        self._require_writes_enabled()
-        request_id_n = _normalize_uuid(request_id, field="request_id")
-        approval_id_n = _normalize_uuid(approval_id, field="approval_id")
-        response = self._post_json(
-            f"/v1/private/watchlist/write/approvals/{action}",
-            body=None,
-            headers={
-                "X-Request-ID": request_id_n,
-                "X-Approval-ID": approval_id_n,
-            },
-        )
-        result = _validate_write_response(response)
-        _require_write_identity(result, request_id_n, approval_id_n)
-        return result
 
     def approve_watchlist_write(self, *, request_id: str, approval_id: str) -> dict[str, object]:
-        result = self._transition_watchlist_write(
-            "approve",
-            request_id=request_id,
-            approval_id=approval_id,
+        return self._transition_write(
+            _WATCHLIST, "approve", scope=None, request_id=request_id, approval_id=approval_id
         )
-        if result["state"] not in {"approved", "applied"}:
-            raise PrivateAPIError("Private write 승인 응답 상태가 올바르지 않습니다.")
-        return result
 
     def reject_watchlist_write(self, *, request_id: str, approval_id: str) -> dict[str, object]:
-        result = self._transition_watchlist_write(
-            "reject",
-            request_id=request_id,
-            approval_id=approval_id,
+        return self._transition_write(
+            _WATCHLIST, "reject", scope=None, request_id=request_id, approval_id=approval_id
         )
-        if result["state"] != "rejected":
-            raise PrivateAPIError("Private write 거부 응답 상태가 올바르지 않습니다.")
-        return result
 
     def apply_watchlist_write(self, *, request_id: str, approval_id: str) -> dict[str, object]:
-        result = self._transition_watchlist_write(
-            "apply",
-            request_id=request_id,
-            approval_id=approval_id,
+        return self._transition_write(
+            _WATCHLIST, "apply", scope=None, request_id=request_id, approval_id=approval_id
         )
-        if result["state"] != "applied":
-            raise PrivateAPIError("Private write 적용 응답 상태가 올바르지 않습니다.")
-        return result
+
+    # ── schedule (chat 범위) ──
 
     def submit_schedule_write(
         self,
@@ -401,31 +507,7 @@ class PrivateDataClient:
             expected_version=expected_version,
             payload=payload,
         )
-        intent = bound_intent.intent
-        response = self._post_json(
-            "/v1/private/schedule/write/intents",
-            body={
-                "operation": intent.operation,
-                "expected_version": intent.expected_version,
-                "payload": intent.payload,
-            },
-            headers={
-                "Idempotency-Key": intent.idempotency_key,
-                "X-Request-ID": intent.request_id,
-                "X-Approval-ID": intent.approval_id,
-                "X-AI-Agent-Chat-ID": bound_intent.chat_id,
-            },
-        )
-        result = _validate_write_response(
-            response,
-            allowed_operations=SCHEDULE_WRITE_OPERATIONS,
-        )
-        _require_write_identity(result, intent.request_id, intent.approval_id)
-        if result["operation"] != intent.operation:
-            raise PrivateAPIError("Private write operation 응답이 일치하지 않습니다.")
-        if result["expected_version"] != intent.expected_version:
-            raise PrivateAPIError("Private write version 응답이 일치하지 않습니다.")
-        return result
+        return self._submit_write(_SCHEDULE, bound_intent.intent, bound_intent.chat_id)
 
     def preflight_schedule_write(
         self,
@@ -436,100 +518,37 @@ class PrivateDataClient:
         approval_id: str,
         idempotency_key: str,
     ) -> dict[str, object]:
-        self._require_writes_enabled()
-        operation_n = str(operation or "").strip()
-        if operation_n not in SCHEDULE_WRITE_OPERATIONS:
-            raise ValueError("schedule write operation만 허용합니다.")
-        chat_id_n = normalize_schedule_chat_id(chat_id)
-        request_id_n = _normalize_uuid(request_id, field="request_id")
-        approval_id_n = _normalize_uuid(approval_id, field="approval_id")
-        idempotency_key_n = normalize_idempotency_key(idempotency_key)
-        response = self._post_json(
-            "/v1/private/schedule/write/preflight",
-            body=None,
-            headers={
-                "X-Write-Operation": operation_n,
-                "Idempotency-Key": idempotency_key_n,
-                "X-Request-ID": request_id_n,
-                "X-Approval-ID": approval_id_n,
-                "X-AI-Agent-Chat-ID": chat_id_n,
-            },
+        return self._preflight_write(
+            _SCHEDULE,
+            operation=operation,
+            scope=chat_id,
+            request_id=request_id,
+            approval_id=approval_id,
+            idempotency_key=idempotency_key,
         )
-        result = _validate_preflight_response(
-            response,
-            allowed_operations=SCHEDULE_WRITE_OPERATIONS,
-        )
-        _require_write_identity(result, request_id_n, approval_id_n)
-        if result["operation"] != operation_n:
-            raise PrivateAPIError("Private preflight operation 응답이 일치하지 않습니다.")
-        return result
-
-    def _transition_schedule_write(
-        self,
-        action: str,
-        *,
-        chat_id: str | int,
-        request_id: str,
-        approval_id: str,
-    ) -> dict[str, object]:
-        self._require_writes_enabled()
-        chat_id_n = normalize_schedule_chat_id(chat_id)
-        request_id_n = _normalize_uuid(request_id, field="request_id")
-        approval_id_n = _normalize_uuid(approval_id, field="approval_id")
-        response = self._post_json(
-            f"/v1/private/schedule/write/approvals/{action}",
-            body=None,
-            headers={
-                "X-Request-ID": request_id_n,
-                "X-Approval-ID": approval_id_n,
-                "X-AI-Agent-Chat-ID": chat_id_n,
-            },
-        )
-        result = _validate_write_response(
-            response,
-            allowed_operations=SCHEDULE_WRITE_OPERATIONS,
-        )
-        _require_write_identity(result, request_id_n, approval_id_n)
-        return result
 
     def approve_schedule_write(
         self, *, chat_id: str | int, request_id: str, approval_id: str
     ) -> dict[str, object]:
-        result = self._transition_schedule_write(
-            "approve",
-            chat_id=chat_id,
-            request_id=request_id,
-            approval_id=approval_id,
+        return self._transition_write(
+            _SCHEDULE, "approve", scope=chat_id, request_id=request_id, approval_id=approval_id
         )
-        if result["state"] not in {"approved", "applied"}:
-            raise PrivateAPIError("Private write 승인 응답 상태가 올바르지 않습니다.")
-        return result
 
     def reject_schedule_write(
         self, *, chat_id: str | int, request_id: str, approval_id: str
     ) -> dict[str, object]:
-        result = self._transition_schedule_write(
-            "reject",
-            chat_id=chat_id,
-            request_id=request_id,
-            approval_id=approval_id,
+        return self._transition_write(
+            _SCHEDULE, "reject", scope=chat_id, request_id=request_id, approval_id=approval_id
         )
-        if result["state"] != "rejected":
-            raise PrivateAPIError("Private write 거부 응답 상태가 올바르지 않습니다.")
-        return result
 
     def apply_schedule_write(
         self, *, chat_id: str | int, request_id: str, approval_id: str
     ) -> dict[str, object]:
-        result = self._transition_schedule_write(
-            "apply",
-            chat_id=chat_id,
-            request_id=request_id,
-            approval_id=approval_id,
+        return self._transition_write(
+            _SCHEDULE, "apply", scope=chat_id, request_id=request_id, approval_id=approval_id
         )
-        if result["state"] != "applied":
-            raise PrivateAPIError("Private write 적용 응답 상태가 올바르지 않습니다.")
-        return result
+
+    # ── paper trade (slot 범위) ──
 
     def submit_paper_trade_write(
         self,
@@ -554,32 +573,7 @@ class PrivateDataClient:
         )
         if bound_intent.slot_id != slot_id_n:
             raise ValueError("Paper payload slot과 요청 scope가 일치하지 않습니다.")
-        intent = bound_intent.intent
-        response = self._post_json(
-            "/v1/private/paper/write/intents",
-            body={
-                "operation": intent.operation,
-                "expected_version": intent.expected_version,
-                "payload": intent.payload,
-            },
-            headers={
-                "Idempotency-Key": intent.idempotency_key,
-                "X-Request-ID": intent.request_id,
-                "X-Approval-ID": intent.approval_id,
-                "X-AI-Agent-Paper-Slot-ID": str(slot_id_n),
-            },
-        )
-        result = _validate_write_response(
-            response,
-            allowed_operations=PAPER_TRADE_OPERATIONS,
-        )
-        _require_write_identity(result, intent.request_id, intent.approval_id)
-        if result["operation"] != intent.operation:
-            raise PrivateAPIError("Private Paper operation 응답이 일치하지 않습니다.")
-        if result["expected_version"] != intent.expected_version:
-            raise PrivateAPIError("Private Paper version 응답이 일치하지 않습니다.")
-        _require_paper_result_scope(result, slot_id_n)
-        return result
+        return self._submit_write(_PAPER, bound_intent.intent, slot_id_n)
 
     def preflight_paper_trade_write(
         self,
@@ -590,102 +584,35 @@ class PrivateDataClient:
         approval_id: str,
         idempotency_key: str,
     ) -> dict[str, object]:
-        self._require_paper_writes_enabled()
-        operation_n = str(operation or "").strip()
-        if operation_n not in PAPER_TRADE_OPERATIONS:
-            raise ValueError("Paper trade write operation만 허용합니다.")
-        slot_id_n = normalize_paper_slot_id(slot_id)
-        request_id_n = _normalize_uuid(request_id, field="request_id")
-        approval_id_n = _normalize_uuid(approval_id, field="approval_id")
-        idempotency_key_n = normalize_idempotency_key(idempotency_key)
-        response = self._post_json(
-            "/v1/private/paper/write/preflight",
-            body=None,
-            headers={
-                "X-Write-Operation": operation_n,
-                "Idempotency-Key": idempotency_key_n,
-                "X-Request-ID": request_id_n,
-                "X-Approval-ID": approval_id_n,
-                "X-AI-Agent-Paper-Slot-ID": str(slot_id_n),
-            },
+        return self._preflight_write(
+            _PAPER,
+            operation=operation,
+            scope=slot_id,
+            request_id=request_id,
+            approval_id=approval_id,
+            idempotency_key=idempotency_key,
         )
-        result = _validate_preflight_response(
-            response,
-            allowed_operations=PAPER_TRADE_OPERATIONS,
-        )
-        _require_write_identity(result, request_id_n, approval_id_n)
-        if result["operation"] != operation_n:
-            raise PrivateAPIError("Private Paper preflight operation 응답이 일치하지 않습니다.")
-        _require_paper_result_scope(result, slot_id_n)
-        return result
-
-    def _transition_paper_trade_write(
-        self,
-        action: str,
-        *,
-        slot_id: int,
-        request_id: str,
-        approval_id: str,
-    ) -> dict[str, object]:
-        self._require_paper_writes_enabled()
-        slot_id_n = normalize_paper_slot_id(slot_id)
-        request_id_n = _normalize_uuid(request_id, field="request_id")
-        approval_id_n = _normalize_uuid(approval_id, field="approval_id")
-        response = self._post_json(
-            f"/v1/private/paper/write/approvals/{action}",
-            body=None,
-            headers={
-                "X-Request-ID": request_id_n,
-                "X-Approval-ID": approval_id_n,
-                "X-AI-Agent-Paper-Slot-ID": str(slot_id_n),
-            },
-        )
-        result = _validate_write_response(
-            response,
-            allowed_operations=PAPER_TRADE_OPERATIONS,
-        )
-        _require_write_identity(result, request_id_n, approval_id_n)
-        _require_paper_result_scope(result, slot_id_n)
-        return result
 
     def approve_paper_trade_write(
         self, *, slot_id: int, request_id: str, approval_id: str
     ) -> dict[str, object]:
-        result = self._transition_paper_trade_write(
-            "approve",
-            slot_id=slot_id,
-            request_id=request_id,
-            approval_id=approval_id,
+        return self._transition_write(
+            _PAPER, "approve", scope=slot_id, request_id=request_id, approval_id=approval_id
         )
-        if result["state"] not in {"approved", "applied"}:
-            raise PrivateAPIError("Private Paper 승인 응답 상태가 올바르지 않습니다.")
-        return result
 
     def reject_paper_trade_write(
         self, *, slot_id: int, request_id: str, approval_id: str
     ) -> dict[str, object]:
-        result = self._transition_paper_trade_write(
-            "reject",
-            slot_id=slot_id,
-            request_id=request_id,
-            approval_id=approval_id,
+        return self._transition_write(
+            _PAPER, "reject", scope=slot_id, request_id=request_id, approval_id=approval_id
         )
-        if result["state"] != "rejected":
-            raise PrivateAPIError("Private Paper 거부 응답 상태가 올바르지 않습니다.")
-        return result
 
     def apply_paper_trade_write(
         self, *, slot_id: int, request_id: str, approval_id: str
     ) -> dict[str, object]:
-        result = self._transition_paper_trade_write(
-            "apply",
-            slot_id=slot_id,
-            request_id=request_id,
-            approval_id=approval_id,
+        return self._transition_write(
+            _PAPER, "apply", scope=slot_id, request_id=request_id, approval_id=approval_id
         )
-        if result["state"] != "applied":
-            raise PrivateAPIError("Private Paper 적용 응답 상태가 올바르지 않습니다.")
-        return result
 
     def list_watchlist(self) -> list[dict[str, str]]:
         payload = self._get_json("/v1/private/watchlist")
@@ -1179,6 +1106,14 @@ _PAPER_PERFORMANCE_FIELDS = {
     "total_return_pct", "max_drawdown_pct", "sharpe", "n_open_positions",
     "open_cost",
 }
+# 서버가 나중에 더한 필드. **있으면 검증하고, 없어도 받는다.**
+# 예전에는 키 집합이 위 10개와 정확히 같아야 했는데, 서버(`paper_metrics`)가
+# `trade_sharpe`·`seed_trusted`를 더한 뒤로 **모든** 성과 응답이 형식 오류로 떨어져
+# Paper UI가 매번 직접 DB로 물러났다(2026-11-12 로그: 폴백 90건 중 90건). 시험용
+# 가짜 응답만 10개 키여서 테스트는 통과했다.
+_PAPER_PERFORMANCE_OPTIONAL_FIELDS = {
+    "trade_sharpe", "seed_trusted", "excluded_n", "excluded_pnl", "raw_total_pnl",
+}
 
 
 def _valid_int(value: object, *, minimum: int = 1) -> bool:
@@ -1376,7 +1311,13 @@ def _finite_number(value: object) -> bool:
 
 
 def _validate_paper_performance(item: object) -> dict[str, object]:
-    if not isinstance(item, dict) or set(item) != _PAPER_PERFORMANCE_FIELDS:
+    if (
+        not isinstance(item, dict)
+        or not _PAPER_PERFORMANCE_FIELDS <= set(item)
+        or not set(item) <= (
+            _PAPER_PERFORMANCE_FIELDS | _PAPER_PERFORMANCE_OPTIONAL_FIELDS
+        )
+    ):
         raise PrivateAPIError("paper performance 항목 형식이 올바르지 않습니다.")
     if not _valid_int(item["slot_id"]):
         raise PrivateAPIError("paper performance slot id 형식이 올바르지 않습니다.")
@@ -1395,6 +1336,16 @@ def _validate_paper_performance(item: object) -> dict[str, object]:
             raise PrivateAPIError(f"paper performance {field} 형식이 올바르지 않습니다.")
     if item["sharpe"] is not None and not _finite_number(item["sharpe"]):
         raise PrivateAPIError("paper performance sharpe 형식이 올바르지 않습니다.")
+    trade_sharpe = item.get("trade_sharpe")
+    if trade_sharpe is not None and not _finite_number(trade_sharpe):
+        raise PrivateAPIError("paper performance trade_sharpe 형식이 올바르지 않습니다.")
+    if "seed_trusted" in item and not isinstance(item["seed_trusted"], bool):
+        raise PrivateAPIError("paper performance seed_trusted 형식이 올바르지 않습니다.")
+    if "excluded_n" in item and not _valid_int(item["excluded_n"], minimum=0):
+        raise PrivateAPIError("paper performance excluded_n 형식이 올바르지 않습니다.")
+    for field in ("excluded_pnl", "raw_total_pnl"):
+        if field in item and not _finite_number(item[field]):
+            raise PrivateAPIError(f"paper performance {field} 형식이 올바르지 않습니다.")
     return dict(item)
 
 

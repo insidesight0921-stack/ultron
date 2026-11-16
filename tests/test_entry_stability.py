@@ -126,26 +126,97 @@ def test_a_condition_without_a_sample_says_so():
 # 나와 들켰다 — 정의상 기준선과 같아야 하는 조건이었다.
 
 
-def test_the_unconditional_condition_sits_at_the_middle():
-    """진입확률 1.0이면 기준선과 **정확히 같은 값**이다 → 백분위 50.
+def test_ties_are_counted_as_half():
+    """기준선과 **정확히 같은 값**이면 백분위 50이다(mid-p).
 
-    동률을 절반으로 세지 않으면 0이 되어 '우연보다 나쁨'으로 읽힌다.
+    동률을 절반으로 세지 않으면 0이 되어 '우연보다 나쁨'으로 읽힌다. 가격이 전혀
+    움직이지 않는 시세는 날짜를 어떻게 섞어도 같은 시세라, 모든 시행이 동률이다.
     """
-    series = _series()
-    b = eb.permuted_baseline(series, eb.CONDITIONS["베이스라인(무조건)"], trials=20)
-    assert b["rate"] == 1.0
-    assert 45 <= b["percentile_of_actual"] <= 55
+    flat = [{"closes": [10000.0] * 200, "volumes": None} for _ in range(3)]
+    b = eb.permuted_baseline(flat, eb.CONDITIONS["베이스라인(무조건)"], trials=20)
+    assert b["percentile_of_actual"] == 50.0
 
 
 def test_the_baseline_uses_the_same_no_reentry_rule():
-    """양쪽에 같은 규칙이 적용돼야 공정한 비교다."""
+    """양쪽에 같은 규칙이 적용돼야 공정한 비교다 — 기준선도 `event_study`를 탄다."""
     import inspect
-    src = inspect.getsource(eb.permuted_baseline)
+    src = inspect.getsource(eb.permuted_baselines)
     assert "event_study(" in src
     assert "_returns_at" not in src
 
 
-def test_the_entry_rate_is_estimated_from_the_condition():
-    series = _series()
-    b = eb.permuted_baseline(series, lambda f: f["ma20_gap"] > 0, trials=10)
-    assert 0 < b["rate"] <= 1.0
+def test_the_baseline_enters_about_as_often_as_the_condition():
+    """기준선이 실제보다 훨씬 자주 진입하면 평균의 분산이 줄어 귀무분포가 좁아진다.
+
+    2026-11-12 이전 구현은 1.7~4.6배 자주 진입했다.
+    """
+    series = _series(count=12)
+    b = eb.permuted_baseline(series, eb.CONDITIONS["신고가돌파"], trials=20)
+    assert 0.7 <= b["entry_ratio"] <= 1.3
+    assert b["method"] == "shuffled_days"
+
+
+# ─── 검사 자체의 오탐률 (2026-11-12) ─────────────────
+#
+# 음성 대조(`베이스라인(무조건)`)는 통과하는데 검사는 고장나 있었다. 무조건 진입은
+# 시점을 고르지 않으므로, **시점을 고르는 조건에서만 생기는 결함**을 못 잡는다.
+# 그래서 "정보가 없는 시세에 실제 조건을 돌렸을 때 유의로 나오는 비율"을 직접 잰다.
+
+
+def _market_world(seed, stocks=24, bars=200):
+    """공통 시장 요인 + 종목 잡음. 과거가 미래를 말해 주지 않는다(엣지 0)."""
+    rng = random.Random(seed)
+    market = [rng.gauss(0.0004, 0.010) for _ in range(bars)]
+    out = []
+    for _ in range(stocks):
+        beta, px, closes = rng.uniform(0.6, 1.4), 10000.0, []
+        for day in range(bars):
+            px *= 1 + beta * market[day] + rng.gauss(0, 0.018)
+            closes.append(px)
+        out.append({"closes": closes, "volumes": None})
+    return out
+
+
+def test_a_condition_with_no_information_is_rarely_called_significant():
+    """**엣지가 없는데 백분위가 양 극단으로 가는 비율**이 우연 수준이어야 한다.
+
+    정상이면 ≥95와 ≤5를 합쳐 약 10%다. 예전 구현은 같은 설정에서 58~67%였다 —
+    `CONDITION_REVIEW`의 0/100 백분위가 판정이 아니었다는 뜻이다.
+    상태에 따라 켜지는 조건(역추세·정배열)이 가장 까다롭다: 진입 수가 결과에
+    달려 있어, 신호만 옮기는 기준선으로는 한쪽으로 쏠린다.
+    """
+    conds = {k: eb.CONDITIONS[k] for k in ("신고가돌파", "역추세", "정배열")}
+    worlds, extreme, total = 20, 0, 0
+    for seed in range(worlds):
+        result = eb.permuted_baselines(_market_world(4000 + seed), conds, trials=40)
+        for b in result.values():
+            if b["percentile_of_actual"] is None:
+                continue
+            total += 1
+            extreme += b["percentile_of_actual"] >= 95 or b["percentile_of_actual"] <= 5
+    assert total >= 50
+    assert extreme / total <= 0.25          # 기대 약 0.10 — 표본 60개의 여유
+
+
+def test_shuffling_days_keeps_each_stock_and_the_cross_section():
+    """섞는 것은 시간 순서뿐이다 — 종목별 수익률 집합과 같은 날의 짝은 그대로다."""
+    world = _market_world(1, stocks=3, bars=80)
+    shuffled = eb.shuffled_days(world, random.Random(7))
+
+    def rets(closes):
+        return [round(b / a - 1, 10) for a, b in zip(closes, closes[1:])]
+
+    for before, after in zip(world, shuffled):
+        assert sorted(rets(before["closes"])) == sorted(rets(after["closes"]))
+        assert after["closes"][0] == before["closes"][0]
+    # 같은 날의 수익률이 종목들 사이에서 같은 자리에 온다
+    pairs_before = set(zip(rets(world[0]["closes"]), rets(world[1]["closes"])))
+    pairs_after = set(zip(rets(shuffled[0]["closes"]), rets(shuffled[1]["closes"])))
+    assert pairs_before == pairs_after
+
+
+def test_shuffling_handles_stocks_of_different_lengths():
+    world = _market_world(2, stocks=2, bars=120)
+    world[1]["closes"] = world[1]["closes"][-70:]          # 늦게 상장한 종목
+    shuffled = eb.shuffled_days(world, random.Random(3))
+    assert [len(s["closes"]) for s in shuffled] == [120, 70]

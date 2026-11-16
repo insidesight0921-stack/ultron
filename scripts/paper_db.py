@@ -35,7 +35,6 @@ import logging
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Iterator
@@ -49,6 +48,7 @@ DEFAULT_DB_PATH = PATHS.paper_db
 
 log = logging.getLogger("paper_db")
 _LOCK = Lock()
+_ALLOCATION_TOL = 1e-9   # 비중 합계 비교의 부동소수 여유
 
 # 디폴트 (환경변수 override 가능)
 DEFAULT_SEED_KRW = int(os.getenv("PAPER_SEED_CAPITAL_KRW", "100000000"))  # 1억
@@ -84,6 +84,26 @@ def _conn(db_path: Path | str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]
         yield con
     finally:
         con.close()
+
+
+@contextmanager
+def _transaction(con: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """여러 문장을 **한 번에** 적용한다 — `BEGIN IMMEDIATE … COMMIT`, 실패하면 ROLLBACK.
+
+    연결은 autocommit이라 예전에는 거래 INSERT → 포지션 UPSERT → 슬롯 현금 UPDATE가
+    각각 따로 커밋됐다. 둘째·셋째 문장이 실패하면(다른 프로세스가 쓰기 잠금을 쥔
+    `database is locked` 등) **거래 행만 남고 포지션·현금은 그대로**였다.
+    `IMMEDIATE`는 읽기 전에 쓰기 잠금을 잡아, 잔고 확인과 차감 사이에 다른 프로세스가
+    끼어드는 것도 막는다(`_LOCK`은 이 프로세스 안의 스레드만 막는다).
+    """
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        yield con
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    else:
+        con.execute("COMMIT")
 
 
 def _ensure_schema(con: sqlite3.Connection) -> None:
@@ -188,7 +208,7 @@ def ensure_seed(
     if seed_capital is None:
         seed_capital = DEFAULT_SEED_KRW
 
-    with _LOCK, _conn(db_path) as con:
+    with _LOCK, _conn(db_path) as con, _transaction(con):
         # portfolio (UNIQUE name)
         existing = con.execute(
             "SELECT id, seed_capital FROM portfolios WHERE name = ?",
@@ -206,13 +226,33 @@ def ensure_seed(
             portfolio_id = int(existing["id"])
 
         # slots (UNIQUE portfolio_id+name)
+        # **없는 슬롯만, 합계가 100%를 넘지 않을 때만 만든다.** 예전에는 조건 없이
+        # `INSERT OR IGNORE`였다 — 정의에 슬롯을 하나 더하고 기존 비중을 줄이면 기존
+        # 행은 그대로 남고 새 슬롯만 현금과 함께 생겨 합계가 다시 100%를 넘었다
+        # (2026-08-29 110% 사고와 같은 경로). 시드 금액은 **DB에 저장된 포트폴리오
+        # 시드**로 잡는다: 이미 있는 포트폴리오에 다른 인자가 넘어와도 섞이지 않는다.
+        stored_seed = float(
+            existing["seed_capital"] if existing is not None else seed_capital)
+        present = [_row_to_dict(r) for r in con.execute(
+            "SELECT * FROM slots WHERE portfolio_id = ?", (portfolio_id,)).fetchall()]
+        names = {row["name"] for row in present}
         for slot_name, pct in SLOT_DEFINITIONS:
-            slot_capital = float(seed_capital) * pct
+            if slot_name in names:
+                continue
+            total = sum(float(row.get("allocation_pct") or 0) for row in present)
+            if total + pct > 1.0 + _ALLOCATION_TOL:
+                log.warning(
+                    "슬롯 '%s' 자동 생성 거부 — 비중 합계가 %.1f%%가 됩니다"
+                    "(현재 %.1f%% + %.1f%%). 기존 슬롯 비중을 먼저 조정하세요.",
+                    slot_name, (total + pct) * 100, total * 100, pct * 100)
+                continue
             con.execute(
-                "INSERT OR IGNORE INTO slots(portfolio_id, name, allocation_pct, current_capital) "
+                "INSERT INTO slots(portfolio_id, name, allocation_pct, current_capital) "
                 "VALUES (?, ?, ?, ?)",
-                (portfolio_id, slot_name, pct, slot_capital),
+                (portfolio_id, slot_name, pct, stored_seed * pct),
             )
+            present.append({"name": slot_name, "allocation_pct": pct})
+            names.add(slot_name)
 
         # 결과 반환
         portfolio = con.execute(
@@ -392,7 +432,7 @@ def record_buy(
     fees = float(fees)
     total_cost = qty * px + fees
 
-    with _LOCK, _conn(db_path) as con:
+    with _LOCK, _conn(db_path) as con, _transaction(con):
         sid = _resolve_slot_id(con, slot)
         if sid is None:
             raise ValueError(f"존재하지 않는 슬롯: {slot!r}")
@@ -479,7 +519,7 @@ def record_sell(
     fees = float(fees)
     proceeds = qty * px - fees
 
-    with _LOCK, _conn(db_path) as con:
+    with _LOCK, _conn(db_path) as con, _transaction(con):
         sid = _resolve_slot_id(con, slot)
         if sid is None:
             raise ValueError(f"존재하지 않는 슬롯: {slot!r}")
@@ -575,7 +615,7 @@ def ipo_upsert(
     """IPO 종목 신규 등록 또는 업데이트 (name 기준 upsert)."""
     import json as _json
     factors_json = _json.dumps(factors, ensure_ascii=False) if factors else None
-    with _conn(db_path) as con:
+    with _conn(db_path) as con, _transaction(con):
         existing = con.execute(
             "SELECT id FROM ipo_records WHERE name=?", (name,)
         ).fetchone()
@@ -612,7 +652,7 @@ def ipo_upsert(
 def ipo_close(name: str, listing_price: float, db_path=DEFAULT_DB_PATH) -> dict | None:
     """상장 결과 입력 — 공모가 대비 수익률 자동 계산."""
     import json as _json
-    with _conn(db_path) as con:
+    with _conn(db_path) as con, _transaction(con):
         row = con.execute(
             "SELECT id, factors FROM ipo_records WHERE name=?", (name,)
         ).fetchone()

@@ -203,10 +203,14 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 def test_both_auto_buy_paths_check_market_hours():
     """키움·콴텍 두 경로 모두 장외면 큐로 보내야 한다 — 한쪽만 고치면 편향이 남는다."""
     src = (SCRIPTS / "telegram_bot.py").read_text(encoding="utf-8")
+    # 2026-11-12: 키움·콴텍 승인 콜백의 실행 흐름이 `rebalance_exec.run_approval` 한 벌로 합쳐졌다 —
+    # 한쪽만 고칠 수 없게 됐다. 두 콜백이 그 흐름을 타는지와, 흐름이 장외를 보는지를 본다.
     kium, quant = _buy_callbacks(src)
     for body in (kium, quant):
-        assert "is_market_hours" in body      # 장외면 큐로
-        assert "_po.enqueue" in body          # 실제로 적재까지
+        assert "await _rx.run_approval(" in body
+    flow = (SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8")
+    assert "not _po.is_market_hours(now)" in flow      # 장외면 큐로
+    assert "_po.enqueue, queued" in flow               # 실제로 적재까지
 
 
 def test_intraday_monitor_drains_the_queue():

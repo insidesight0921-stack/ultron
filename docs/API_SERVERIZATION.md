@@ -1,5 +1,8 @@
 # Phase 2 데이터 API 서버화
 
+> **2026-11-12 갱신:** 이 문서의 Private 쓰기 활성화 서술(readiness evidence · bundle fingerprint · dry-run cutover)은 전환 당시의 기록이다. 현행 기동 검사는 `docs/PRIVATE_API_CONTRACT.md` §7을 본다. 전환 도구는 `archive/private_write_migration/`으로 보관했다.
+
+
 > 상태: 2026-08-26 Shareable API + Private 조회 + watchlist API 쓰기 운영 중
 > 목표: 직접 파일·DB 접근을 명시적 API 계약으로 점진 전환하고, Private와 MCP용
 > Shareable 표면을 코드 수준에서 분리한다.

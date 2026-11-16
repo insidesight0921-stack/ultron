@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -166,7 +165,6 @@ def refine(raw_text: str, raw_filename: str) -> dict:
     """raw 메모 → 정제된 dict"""
     # 관련 노트 검색
     related = find_related_notes(raw_text, k=5)
-    related_titles = list({Path(r["file"]).stem for r in related})
 
     # LLM 입력 구성
     titles_csv = ", ".join(existing_note_titles())

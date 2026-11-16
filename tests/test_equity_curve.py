@@ -267,3 +267,69 @@ def test_report_empty_state():
     ev = ec.evaluate({"days": [], "n_days": 0, "coverage": None,
                       "missing_days": [], "missing_tickers": {}}, {})
     assert "평가할 거래일이 없습니다" in ec.format_report(ev)
+
+
+# ─── 달력 밖 거래 · 시드 기준점 (2026-11-12) ─────────
+
+WEEK = ["20260605", "20260608", "20260609"]          # 금 · (주말) · 월 · 화
+
+
+def test_a_weekend_trade_lands_on_the_next_trading_day():
+    """달력에 없는 날의 거래를 버리면 매수 원가만큼 자산이 부풀어 오른다.
+
+    토요일 매수 20만 → 월요일 매도 18만. 실제 결과는 −2만이다. 예전 재생은 매수를
+    버리고 매도 대금만 더해 +18만으로 냈다.
+    """
+    trades = [_t("buy", "20260605", qty=1, price=50_000, tid=1),
+              _t("buy", "20260606", qty=2, price=100_000, ticker="000660", tid=2),
+              _t("sell", "20260608", qty=2, price=90_000, ticker="000660", tid=3)]
+    frames = ec.replay(trades, WEEK, SEEDS)
+
+    monday = next(f for f in frames if f["date"] == "20260608")["slots"]["키움"]
+    assert monday["cash"] == 10_000_000 - 50_000 - 200_000 + 180_000
+    assert "000660" not in monday["holdings"]
+
+
+def test_replay_cash_matches_seed_plus_trades():
+    """재생이 끝난 현금 = 시드 + 거래 합. 어긋나면 어떤 거래가 빠진 것이다."""
+    import migrate_slot_cash as msc
+
+    trades = [_t("buy", "20260605", qty=3, price=70_000, fees=100, tid=1),
+              _t("buy", "20260606", qty=1, price=90_000, fees=50, tid=2),
+              _t("sell", "20260607", qty=2, price=80_000, fees=70, tid=3),
+              _t("sell", "20260609", qty=1, price=75_000, fees=30, tid=4)]
+    final = ec.replay(trades, WEEK, SEEDS)[-1]["slots"]["키움"]["cash"]
+
+    assert final == pytest.approx(msc.expected_cash(SEEDS["키움"], trades))
+
+
+def test_trades_after_the_calendar_ends_are_counted_not_hidden():
+    trades = [_t("buy", "20260605", tid=1), _t("buy", "20260612", tid=2)]
+    assert ec.unapplied_trades(trades, WEEK) == 1
+    curve = ec.build(trades, WEEK, SEEDS, {"005930": {d: 100_000.0 for d in WEEK}})
+    assert curve["unapplied_trades"] == 1
+
+
+def test_the_curve_is_anchored_at_the_seed():
+    """기준점은 시드다 — 첫 거래일 종가가 아니다.
+
+    첫날 100,000원에 10주를 사고 그날 종가가 95,000원이면, 수익률은 시드 대비
+    −0.25%다(2천만 중 −5만). 예전에는 첫날 종가에서 시작해 이 손실이 0으로 보였다.
+    """
+    cal = ["20260601", "20260602", "20260603"]
+    series = {"005930": {"20260602": 95_000.0, "20260603": 95_000.0}}
+    curve = ec.build([_t("buy", "20260602")], cal, SEEDS, series)
+
+    assert curve["anchored"] is True
+    assert curve["days"][0] == {
+        "date": "20260601", "slots": dict(SEEDS), "total": sum(SEEDS.values())}
+    values = [d["total"] for d in curve["days"]]
+    assert ec.total_return(values) == -0.25
+    assert ec.max_drawdown(values) == 0.25
+
+
+def test_no_anchor_when_the_calendar_starts_on_the_first_trade_day():
+    curve = ec.build([_t("buy", "20260601")], CAL, SEEDS,
+                     {"005930": {d: 100_000.0 for d in CAL}})
+    assert curve["anchored"] is False
+    assert curve["days"][0]["date"] == "20260601"

@@ -1,0 +1,24 @@
+#!/bin/sh
+# pre-push — 밀기 전에 테스트와 린트를 돌린다 (2026-11-12).
+#
+# 왜 있나. tests/conftest.py에는 "테스트가 운영 데이터를 건드리면 배너를 찍고 종료 코드를
+# 1로 바꾸는" 감시가 있는데, 그 종료 코드를 읽는 곳이 없었다. 그래서 테스트가 운영
+# mode_decisions.jsonl에 가짜 행을 쌓는 것을 2주 넘게 몰랐다(144행 전부가 테스트 행).
+#
+# 켜는 법(저장소마다 한 번):  git config core.hooksPath githooks
+# 급할 때 건너뛰기:           git push --no-verify
+set -e
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+PY="$ROOT/.venv/bin/python"
+[ -x "$PY" ] || PY="python3"
+
+echo "▶ pytest"
+"$PY" -m pytest -q -p no:cacheprovider
+
+echo "▶ ruff"
+if [ -x "$ROOT/.venv/bin/ruff" ]; then
+  "$ROOT/.venv/bin/ruff" check scripts tests
+else
+  "$PY" -m ruff check scripts tests
+fi

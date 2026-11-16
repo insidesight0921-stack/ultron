@@ -1,6 +1,5 @@
 """research_bot 테스트 — RAG 약함 판정·DDG 파싱·research 오케스트레이션(mock)."""
 from __future__ import annotations
-import pytest
 
 import research_bot as rb
 
@@ -12,21 +11,41 @@ def test_rag_weak_empty():
     assert rb.rag_is_weak([]) is True
 
 
+def _row(distance, **extra):
+    """`ask.retrieve`가 돌려주는 LanceDB 행 모양 — 거리 키는 `_distance`다."""
+    return {"text": "본문", "title": "노트", "path": "wiki/노트.md",
+            "_distance": distance, **extra}
+
+
 def test_rag_weak_far():
-    assert rb.rag_is_weak([{"distance": 0.6}, {"distance": 0.7}]) is True
+    assert rb.rag_is_weak([_row(0.6), _row(0.7)]) is True
 
 
 def test_rag_strong_close():
-    assert rb.rag_is_weak([{"distance": 0.2}, {"distance": 0.6}]) is False
+    assert rb.rag_is_weak([_row(0.2), _row(0.6)]) is False
 
 
-def test_rag_weak_no_distance_field():
-    assert rb.rag_is_weak([{"text": "x"}]) is True
+def test_rag_reads_the_key_lancedb_actually_returns():
+    """**2026-11-12.** `distance`를 읽어 값이 하나도 안 잡혔고 항상 '약함'이었다.
+
+    가짜 dict(`{"distance": ...}`)로만 시험해 통과했다 — 픽스처가 실제 행과 달랐다.
+    """
+    assert rb.rag_is_weak([{"_distance": 0.1}]) is False
+    assert rb.rag_is_weak([{"_distance": 0.9}]) is True
+    # 옛 이름도 받는다(호환)
+    assert rb.rag_is_weak([{"distance": 0.1}]) is False
+    assert rb.rag_is_weak([{"distance": 0.9}]) is True
+
+
+def test_rag_unknown_distance_does_not_leak_to_web():
+    """청크는 있는데 거리를 모르면 약하다고 보지 않는다 — 웹으로 내보내지 않는다."""
+    assert rb.rag_is_weak([{"text": "x"}]) is False
+    assert rb.rag_is_weak([{"_distance": None}, {"_distance": "n/a"}]) is False
 
 
 def test_rag_weak_threshold_boundary():
-    assert rb.rag_is_weak([{"distance": 0.50}]) is False   # 0.50 == threshold (not >)
-    assert rb.rag_is_weak([{"distance": 0.51}]) is True
+    assert rb.rag_is_weak([_row(0.50)]) is False   # 0.50 == threshold (not >)
+    assert rb.rag_is_weak([_row(0.51)]) is True
 
 
 # ─── DDG 파싱 ───────────────────────────────────────

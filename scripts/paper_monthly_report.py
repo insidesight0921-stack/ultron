@@ -65,10 +65,39 @@ def slice_curve(curve: dict, start: date, end: date) -> dict:
     days = [d for d in curve.get("days", []) if lo <= d["date"] <= hi]
     missing = [d for d in curve.get("missing_days", []) if lo <= d <= hi]
     total = len(days) + len(missing)
+    # 그 달의 **기준점** = 직전 평가일(보통 전월 마지막 거래일). `days`에는 넣지 않고
+    # 따로 싣는다 — 거래일 수·커버리지는 그 달의 것만 세야 한다.
+    before = [d for d in curve.get("days", []) if d["date"] < lo]
     return {"days": days, "n_days": len(days),
             "coverage": round(len(days) / total, 3) if total else None,
             "missing_days": missing,
-            "missing_tickers": curve.get("missing_tickers", {})}
+            "missing_tickers": curve.get("missing_tickers", {}),
+            "base": before[-1] if (before and days) else None}
+
+
+def evaluate_month(sliced: dict, bench: dict, *, rf_annual: float = 0.0) -> dict:
+    """한 달 구간 지표 — **전월 마지막 평가일을 기준점으로** 잰다(순수).
+
+    예전에는 그 달 첫 거래일 종가가 기준이라 매달 **첫 거래일의 손익이 빠졌다.**
+    월간 수익률을 이어 붙여도 누적과 맞지 않았다. 기준점이 없으면(첫 달 등) 그 달
+    첫날에서 시작하고, 그 사실을 `based_on_prev_close=False`로 남긴다.
+    """
+    import equity_curve as ec
+
+    base = sliced.get("base")
+    curve = dict(sliced)
+    if base is not None:
+        curve["days"] = [base] + list(sliced["days"])
+    out = ec.evaluate(curve, bench, rf_annual=rf_annual)
+    used_base = bool(
+        base is not None and out.get("series")
+        and out["series"][0]["date"] == base["date"])
+    if used_base:
+        # 기준점은 수익률의 분모일 뿐 그 달의 거래일이 아니다.
+        out["n_days"] = max(0, out["n_days"] - 1)
+        out["start"] = out["series"][1]["date"] if len(out["series"]) > 1 else None
+    out["based_on_prev_close"] = used_base
+    return out
 
 
 # ─── 집계 (순수) ─────────────────────────────────────
@@ -124,8 +153,8 @@ def build_report(roundtrips: Iterable[dict], *, as_of: date,
     if curve is not None and bench is not None:
         import equity_curve as ec
 
-        month_metrics = ec.evaluate(slice_curve(curve, start, end), bench,
-                                    rf_annual=rf_annual)
+        month_metrics = evaluate_month(slice_curve(curve, start, end), bench,
+                                       rf_annual=rf_annual)
         cumulative_metrics = ec.evaluate(curve, bench, rf_annual=rf_annual)
         cumulative_metrics["verdict"] = ec.verdict(cumulative_metrics)
 

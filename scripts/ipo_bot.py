@@ -37,14 +37,10 @@ import json
 import logging
 import re
 import sys
-import time
-import urllib.request
 from dataclasses import dataclass, field, asdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
-from urllib.error import URLError, HTTPError
-from urllib.parse import urlencode
 
 from storage_paths import PATHS
 
@@ -2119,7 +2115,7 @@ def _cmd_debug_html(source: str = "38", raw_payload: Optional[str] = None) -> No
         rows = _re.findall(r"<tr", html, _re.IGNORECASE)
         print(f"   <tr> 개수: {len(rows)}")
 
-    print(f"   파일을 열어 td 컬럼 순서 확인 후 파서 수정")
+    print("   파일을 열어 td 컬럼 순서 확인 후 파서 수정")
 
 
 def _cli() -> None:
@@ -2163,7 +2159,8 @@ def _cli() -> None:
         use_json = getattr(args, "json", False)
         msg, items = run("scan", days_ahead=days, top_n=top)
         if use_json:
-            import json as _json, dataclasses as _dc
+            import json as _json
+            import dataclasses as _dc
             def _serial(obj):
                 if isinstance(obj, dict):
                     d = dict(obj)

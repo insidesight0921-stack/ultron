@@ -3,7 +3,6 @@
 외부 호출(_http_get / _summarize_via_llm)은 monkeypatch. 네트워크/LLM 불필요.
 """
 from __future__ import annotations
-import pytest
 
 import news_bot as nb
 

@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
@@ -201,7 +200,8 @@ def test_the_weekly_kium_scan_records_its_judgment():
 
 
 def test_the_monthly_rebalance_records_its_recommendation():
-    got = _calls_with_kw(SCRIPTS / "telegram_bot.py", "quant_recommend", "log_path")
+    # 2026-11-12: 글·국면·실행 목록을 한 번에 계산하는 `recommend_bundle`로 바뀌었다.
+    got = _calls_with_kw(SCRIPTS / "telegram_bot.py", "quant_recommend_bundle", "log_path")
     assert got and all(got), "월간 리밸런싱이 log_path 없이 추천을 부른다"
 
 

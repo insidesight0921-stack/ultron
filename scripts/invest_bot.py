@@ -37,6 +37,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+import series_cache as sc
 from storage_paths import PATHS
 from data_api_client import DataAPIError, ShareableDataClient, data_api_enabled
 from market_data_collector import (
@@ -238,20 +239,53 @@ def _ohlcv_payload_to_frame(payload: dict):
     return frame
 
 
+# 캐시의 마지막 봉이 오늘 또는 직전 평일이면 그대로 쓴다. 그보다 뒤처졌으면 새로 받는다.
+OHLCV_CURRENT_WEEKDAY_LAG = 1
+
+
+def frame_last_obs(df) -> str | None:
+    """프레임의 마지막 봉 날짜(YYYYMMDD). 날짜 인덱스가 없으면 None."""
+    try:
+        if df is None or len(df) == 0:
+            return None
+        last = df.index[-1]
+    except (AttributeError, IndexError, TypeError):
+        return None
+    return sc.norm_day(last) if hasattr(last, "strftime") else None
+
+
 def fetch_ohlcv(ticker: str, days: int = 180):
-    """최근 days일치 일봉. Data API 우선, 미스 시 전용 수집기를 사용한다."""
+    """최근 days일치 일봉. Data API 우선, 미스 시 전용 수집기를 사용한다.
+
+    **캐시는 마지막 봉이 최신일 때만 쓴다(2026-11-12).** 예전에는 캐시가 있기만
+    하면 몇 주 전 것이어도 그대로 써서, 「이 종목 사도 돼?」에 지난달 RSI와
+    종가로 답했고 화면에는 날짜가 없었다. 뒤처졌으면 새로 받고, 그것도 실패하면
+    낡은 캐시를 돌려주되 `analyze`가 기준일과 경고를 붙인다.
+    """
     end = datetime.now()
     start = end - timedelta(days=days * 2)  # 비영업일 고려해 넉넉히
+    behind = None
     if data_api_enabled():
         try:
             payload = _DATA_API_CLIENT.latest_ohlcv(ticker)
             if payload is not None:
-                return _ohlcv_payload_to_frame(payload)
+                frame = _ohlcv_payload_to_frame(payload)
+                lag = sc.weekday_lag(sc.last_obs_of(payload, "ohlcv"))
+                if lag is not None and 0 <= lag <= OHLCV_CURRENT_WEEKDAY_LAG:
+                    return frame
+                behind = frame      # 뒤처졌거나 날짜를 모른다 — 새로 받아 본다
         except (DataAPIError, ValueError) as exc:
             log.warning("Shareable Data API OHLCV 실패 — collector 사용: %s", exc)
-    return _fetch_ohlcv_raw(
-        ticker, start.strftime("%Y%m%d"), end.strftime("%Y%m%d")
-    )
+    try:
+        return _fetch_ohlcv_raw(
+            ticker, start.strftime("%Y%m%d"), end.strftime("%Y%m%d")
+        )
+    except Exception as exc:
+        if behind is None:
+            raise
+        log.warning("%s 시세 갱신 실패 — 뒤처진 캐시(마지막 봉 %s)를 표시와 함께 쓴다: %s",
+                    ticker, frame_last_obs(behind), exc)
+        return behind
 
 
 # ─── 지표 계산 (순수 함수) ───────────────────────────
@@ -465,11 +499,18 @@ def analyze(query: str) -> dict:
         return {"error": indicators["error"], "ticker": ticker, "name": name}
 
     signals = detect_signals(indicators)
+    # 지표가 **언제 기준인지**를 결과에 싣는다. 계약(달력 7일)보다 낡았으면 표시한다.
+    as_of = frame_last_obs(df)
+    verdict = sc.freshness({"last_obs": as_of}, "ohlcv", min_rows=0)
     return {
         "ticker": ticker,
         "name": name,
         "indicators": indicators,
         "signals": signals,
+        "as_of": as_of,
+        "age_days": verdict["age_days"],
+        "stale": not verdict["ok"],
+        "stale_reason": verdict["reason"],
     }
 
 
@@ -481,10 +522,18 @@ def format_analysis(result: dict) -> str:
     ind = result["indicators"]
     sigs = result["signals"]
 
-    lines = [
-        f"📈 {name} ({ticker})",
-        f"종가: {ind['last_close']:,.0f}원 ({ind['pct_change']:+.2f}%)",
-    ]
+    lines = [f"📈 {name} ({ticker})"]
+    # 기준일을 먼저 말한다 — 날짜 없는 「종가·RSI」는 오늘 값으로 읽힌다.
+    if "as_of" in result:
+        if result.get("as_of"):
+            age = result.get("age_days")
+            ago = "" if not age else f" ({age}일 전 봉)"
+            lines.append(f"기준일: {sc.fmt_day(result['as_of'])}{ago}")
+        if result.get("stale"):
+            lines.append(
+                f"⚠️ 시세가 최신이 아닙니다 — {result.get('stale_reason') or '기준일 불명'}. "
+                "아래 지표·신호는 **현재 상태가 아닙니다.**")
+    lines.append(f"종가: {ind['last_close']:,.0f}원 ({ind['pct_change']:+.2f}%)")
     if ind.get("RSI14") is not None:
         lines.append(f"RSI(14): {ind['RSI14']:.1f}")
     ma_line = []

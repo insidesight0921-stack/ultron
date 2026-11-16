@@ -21,9 +21,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
-from dataclasses import dataclass, replace, field
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -276,6 +277,20 @@ def _bollinger_signal(item, closes, ticker) -> Optional[Signal]:
     return None
 
 
+def volume_state(volumes) -> str:
+    """최근 봉 거래량 판정(순수) → "confirmed" | "weak" | "unknown".
+
+    unknown: 거래량이 없거나(21봉 미만·결측) 전부 0인 자산 — **판정할 수 없다.**
+    """
+    recent = list(volumes or [])[-21:]
+    if len(recent) < 21 or any(v is None or not math.isfinite(v) for v in recent):
+        return "unknown"
+    avg = sum(recent[:-1]) / 20
+    if avg <= 0:
+        return "unknown"
+    return "confirmed" if recent[-1] >= avg * VOLUME_SPIKE_MULT else "weak"
+
+
 def _stochrsi_signal(item, closes, volumes, ticker) -> Optional[Signal]:
     k, d = compute_stoch_rsi(closes)
     if k[-1] is None or k[-2] is None or d[-1] is None or d[-2] is None:
@@ -284,24 +299,47 @@ def _stochrsi_signal(item, closes, volumes, ticker) -> Optional[Signal]:
     golden = k[-2] <= d[-2] and k[-1] > d[-1]   # %K가 %D 상향 돌파
     oversold = k[-1] <= STOCHRSI_OVERSOLD
     # 거래량 스파이크 (최근봉 vs 직전 20봉 평균)
-    vol_ok = True
-    if volumes and len(volumes) >= 21 and all(v is not None for v in volumes[-21:]):
-        avg = sum(volumes[-21:-1]) / 20
-        vol_ok = avg > 0 and volumes[-1] >= avg * VOLUME_SPIKE_MULT
-    if golden and oversold and vol_ok:
+    volume = volume_state(volumes)
+    if golden and oversold and volume != "weak":
+        # **모르는 것을 '확인됨'이라고 쓰지 않는다.** 예전에는 거래량이 없으면
+        # 확인을 통과시키면서 문구는 "거래량 실린"이었다. 거래량이 없는 자산(환율
+        # 등)은 그대로 신호를 내되, 확인하지 못했다고 적는다.
+        how = ("거래량 실린 골든크로스" if volume == "confirmed"
+               else "골든크로스(거래량 미확인)")
         return Signal(item.name, ticker, "StochRSI", "매수", "🟢",
-                      f"과매도({k[-1]*100:.0f}%) + 거래량 실린 골든크로스 — 진입 타점", price, item.weight)
+                      f"과매도({k[-1]*100:.0f}%) + {how} — 진입 타점", price, item.weight)
     if k[-1] >= STOCHRSI_OVERBOUGHT and k[-2] >= d[-2] and k[-1] < d[-1]:
         return Signal(item.name, ticker, "StochRSI", "경고", "⚠️",
                       f"과매수({k[-1]*100:.0f}%) + 데드크로스 — 익절 타이밍 점검", price, item.weight)
     return None
 
 
+def clean_candles(closes, volumes) -> tuple[list, list]:
+    """종가가 유한한 봉만 남긴다(순수) — **종가와 거래량을 같은 봉끼리** 묶어서.
+
+    예전에는 `None`만 걸렀다. yfinance는 결측을 NaN으로 주는데, NaN 종가 하나가
+    Wilder 평활을 타고 그 뒤 **모든** StochRSI를 NaN으로 만든다 — 그 종목은 NaN 봉이
+    창에서 빠질 때까지(최대 60일) 신호가 없었다. 종가만 걸러 내면 거래량과 길이도
+    어긋났다.
+    """
+    closes = list(closes or [])
+    volumes = list(volumes or [])
+    paired = len(volumes) == len(closes)
+    keep_c, keep_v = [], []
+    for i, c in enumerate(closes):
+        if c is None or not isinstance(c, (int, float)) or not math.isfinite(c):
+            continue
+        keep_c.append(float(c))
+        if paired:
+            v = volumes[i]
+            keep_v.append(float(v) if isinstance(v, (int, float)) and math.isfinite(v)
+                          else None)
+    return keep_c, (keep_v if paired else volumes)
+
+
 def evaluate(item: WatchItem, candles: dict, ticker: str) -> Optional[Signal]:
     """candles: {'closes':[...], 'volumes':[...]}. 신호 없으면 None."""
-    closes = candles.get("closes") or []
-    volumes = candles.get("volumes") or []
-    closes = [c for c in closes if c is not None]
+    closes, volumes = clean_candles(candles.get("closes"), candles.get("volumes"))
     if len(closes) < 30:
         return None
     if item.strategy == "macd":
@@ -321,6 +359,12 @@ def evaluate(item: WatchItem, candles: dict, ticker: str) -> Optional[Signal]:
 
 
 # ─── 멀티 타임프레임 필터 (v3) ──────────────────────
+
+
+# 상위 TF 추세를 **판정하지 못했다**(일봉 조회 실패). "neutral"(혼조)과 다르다.
+TREND_UNKNOWN = "unknown"
+# 마지막 `scan()`에서 시세를 못 얻어 건너뛴 종목 이름(요약 문구용).
+LAST_SCAN_SKIPPED: list[str] = []
 
 
 def compute_trend(daily_closes: list, ma: int = TREND_MA,
@@ -366,7 +410,7 @@ def apply_mtf_filter(sig: Optional[Signal], trend: str) -> Optional[Signal]:
     """
     if sig is None:
         return None
-    if not MTF_ENABLED or trend == "neutral" or sig.strategy == "모니터":
+    if not MTF_ENABLED or trend in ("neutral", TREND_UNKNOWN) or sig.strategy == "모니터":
         return sig
     if sig.action in _BULLISH and trend == "down":
         log.debug(f"MTF 억제(역추세 매수): {sig.name} 일봉 하락")
@@ -494,11 +538,40 @@ def _fetch_daily_raw(yf_symbol: str, period: str = "6mo"):
 
 
 def _yf_symbol(item: WatchItem, ticker: Optional[str]) -> Optional[str]:
+    symbols = yf_symbols(item, ticker)
+    return symbols[0] if symbols else None
+
+
+# 종목코드 → 실제로 응답한 yfinance 심볼. 매 스캔 두 번씩 묻지 않으려고 기억한다.
+_YF_SYMBOL_CACHE: dict[str, str] = {}
+
+
+def yf_symbols(item: WatchItem, ticker: Optional[str]) -> list[str]:
+    """시도할 yfinance 심볼 후보(순수에 가깝다 — 캐시만 읽는다).
+
+    **코스닥 종목은 `.KQ`다.** 예전에는 늘 `.KS`만 붙여서 코스닥 관심종목은 빈
+    응답을 받고 로그 한 줄 없이 건너뛰어졌다. 시장을 모르면 `.KS` 다음 `.KQ`를
+    시도하고, 응답한 쪽을 기억한다.
+    """
     if item.yf_override:
-        return item.yf_override
-    if ticker:
-        return f"{ticker}.KS"
-    return None
+        return [item.yf_override]
+    if not ticker:
+        return []
+    known = _YF_SYMBOL_CACHE.get(str(ticker))
+    if known:
+        return [known]
+    return [f"{ticker}.KS", f"{ticker}.KQ"]
+
+
+def fetch_candles(item: WatchItem, ticker: Optional[str]):
+    """(심볼, 캔들) — 후보를 차례로 시도한다. 전부 실패하면 (None, None)."""
+    for sym in yf_symbols(item, ticker):
+        candles = _fetch_intraday_raw(sym)
+        if candles:
+            if ticker and not item.yf_override:
+                _YF_SYMBOL_CACHE[str(ticker)] = sym
+            return sym, candles
+    return None, None
 
 
 # ─── wiki 파싱 (v2 — 콴텍봇 parse_phase_weights_from_wiki 패턴) ──
@@ -723,21 +796,28 @@ def scan(log_path=None, now: Optional[str] = None) -> list[Signal]:
     """
     stamp = now or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     signals: list[Signal] = []
+    skipped: list[str] = []
+    LAST_SCAN_SKIPPED.clear()
     for item in signal_watchlist():
         ticker = item.code or (None if item.yf_override else resolve_etf_ticker(item.name))
         if not item.yf_override and not ticker:
             log.debug(f"코드 해석 실패 — skip: {item.name}")
             continue
-        sym = _yf_symbol(item, ticker)
-        if not sym:
-            continue
-        candles = _fetch_intraday_raw(sym)
+        sym, candles = fetch_candles(item, ticker)
         if not candles:
+            # 조용히 건너뛰지 않는다 — 시세를 못 얻은 종목은 스캔 대상에서 빠진 것이다.
+            skipped.append(item.name)
             continue
         raw = evaluate(item, candles, ticker or sym)
         sig, trend = raw, "neutral"
         if raw and MTF_ENABLED:
-            trend = compute_trend(_fetch_daily_raw(sym) or [])
+            daily = _fetch_daily_raw(sym)
+            if daily:
+                trend = compute_trend(daily)
+            else:
+                # 일봉을 못 얻은 것은 '중립'이 아니다. 필터는 중립처럼 통과시키되
+                # 기록에는 **unknown**으로 남긴다 — 섞이면 MTF 평가 표본이 오염된다.
+                trend = TREND_UNKNOWN
             sig = apply_mtf_filter(raw, trend)
         if raw and log_path is not None:
             append_log(log_path, build_log_record(
@@ -757,6 +837,10 @@ def scan(log_path=None, now: Optional[str] = None) -> list[Signal]:
                 if alt_sig:
                     append_log(log_path, build_shadow_record(
                         alt_sig, at=stamp, asset_class=item.asset_class))
+    if skipped:
+        LAST_SCAN_SKIPPED.extend(skipped)
+        log.warning("시세를 얻지 못해 건너뛴 종목 %d개: %s",
+                    len(skipped), ", ".join(skipped[:10]))
     return signals
 
 

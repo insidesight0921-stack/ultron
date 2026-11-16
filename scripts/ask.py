@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -64,10 +63,17 @@ def embed(text: str) -> list[float]:
     return vec.tolist()
 
 
+class IndexMissingError(RuntimeError):
+    """LanceDB에 wiki 인덱스 테이블이 없다."""
+
+
 def retrieve(query: str, k: int = DEFAULT_K) -> list[dict]:
     db = lancedb.connect(str(DB_PATH))
     if TABLE_NAME not in db.table_names():
-        sys.exit("❌ 인덱스 없음. 먼저 python index_wiki.py 실행")
+        # 라이브러리 함수는 프로세스를 끝내지 않는다. 예전의 `sys.exit`는
+        # `SystemExit`이라 호출부의 `except Exception`을 그대로 통과해, 인덱스가
+        # 없는 날 지식 질문 한 번에 텔레그램 봇이 통째로 내려갔다.
+        raise IndexMissingError("❌ 인덱스 없음. 먼저 python index_wiki.py 실행")
     table = db.open_table(TABLE_NAME)
     qvec = embed(query)
     return table.search(qvec).metric("cosine").limit(k).to_list()
@@ -157,7 +163,7 @@ def chat_complete(query: str, context: str, model: str = LLM_MODEL) -> str:
 
 def ask(query: str, k: int = DEFAULT_K, stream: bool = True, verbose: bool = False) -> None:
     if verbose:
-        print(f"🔍 검색 중...", file=sys.stderr)
+        print("🔍 검색 중...", file=sys.stderr)
     chunks = retrieve(query, k=k)
     if not chunks:
         print("(검색 결과 없음 — 인덱스가 비어있을 수 있음)", file=sys.stderr)
@@ -216,7 +222,10 @@ def main():
         ap.print_help()
         sys.exit(1)
 
-    ask(args.query, k=args.k, stream=not args.no_stream, verbose=args.verbose)
+    try:
+        ask(args.query, k=args.k, stream=not args.no_stream, verbose=args.verbose)
+    except IndexMissingError as exc:
+        sys.exit(str(exc))
 
 
 if __name__ == "__main__":

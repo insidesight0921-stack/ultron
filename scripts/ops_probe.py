@@ -21,6 +21,9 @@
   - 소유자: `lsof`로 그 포트를 듣는 프로세스 수 — 2026-09-09에 리스너 3개가 2주간
     겹쳐 있었다(java·정체불명 python·paper_ui).
   - 종료코드: `launchctl list`에서 이 프로젝트 라벨의 마지막 종료 코드 ≠ 0.
+  - 원장: 페이퍼 원장이 스스로와 맞는가(`ledger_invariants`) — 슬롯 현금 = 시드 +
+    거래 합, 보유 수량 = 거래 순합, 자산곡선 재생 현금 = DB 현금, 비중 합계 = 100%.
+    2026-10-27에 슬롯 현금이 두 달째 500만원씩 어긋나 있던 것을 다른 추적 중에 발견했다.
 
 무엇을 하지 않나: 고치지 않는다. 재시작하지 않는다. 판정만 남기고, 바뀌면 말한다.
 원장(`ops_probe.jsonl`)은 덧붙이기만 한다. 최신 상세는 `ops_probe_latest.json`에
@@ -34,9 +37,9 @@ import logging
 import os
 import subprocess
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Optional
 
 log = logging.getLogger("ops_probe")
 
@@ -52,7 +55,13 @@ HEALTH_TIMEOUT = 2.0
 #   jsonl_day — JSONL 마지막 줄의 날짜 필드(YYYY-MM-DD 또는 YYYYMMDD 앞 10자).
 #   mtime     — 파일 수정 시각의 날짜.
 #   mtime_h   — 파일 수정 시각, 시간 단위(장중 5분마다 적는 로그용).
+#   contract  — `series_cache` 계약표의 데이터셋. 최신 캐시의 **마지막 관측일**
+#               (요청일·파일명이 아니다)을 읽는다. 행은 계약표에서 만들어진다.
+#   ohlcv_coverage — universe 종목 중 마지막 봉이 문턱 안인 종목의 비율.
 # max_lag: 평일 수(또는 시간). 이 **이상**이면 실패.
+#
+# 위 네 줄(지수·수급·VIX)의 max_lag은 `series_cache.CONTRACTS`의 probe_max_lag과
+# 같은 값이어야 한다 — 테스트가 지킨다. 문턱을 두 곳에 적어 두면 한쪽만 바뀐다.
 FRESHNESS = (
     {"name": "KOSPI 지수 캐시", "kind": "series", "root": "shareable",
      "glob": "cache/indices/market_index_KOSPI_*.json", "max_lag": 3,
@@ -84,6 +93,22 @@ FRESHNESS = (
      "why": "장중 5분마다 적는다. 6시간 조용하면 죽었거나 Mac이 잠들었다"},
 )
 
+# ─── 계약표에서 만든 행 (2026-11-12) ──────────────────
+#
+# 팩터 스냅샷·universe·원/달러·종목 일봉은 감시 대상이 아니었다. 지수·수급·VIX를
+# 한 번씩 놓친 뒤 그 자리만 등록했기 때문이다 — 원/달러 502일 이력이 3개월
+# 파일에 가려진 채 두 달, 종목 일봉은 as_of(요청일)만 있어 멈춰도 알 수 없었다.
+# 문턱은 `series_cache.CONTRACTS` 한 곳에 있고 여기서는 그 표로 행을 만든다.
+# 계약표를 못 읽으면 그 사실이 실패 행으로 남는다(조용히 빠지지 않는다).
+try:
+    import series_cache as _sc
+    FRESHNESS = FRESHNESS + tuple(_sc.probe_items())
+except Exception as _exc:  # noqa: BLE001
+    _sc = None
+    FRESHNESS = FRESHNESS + (
+        {"name": "신선도 계약표", "kind": "broken", "root": "shareable", "max_lag": 0,
+         "detail": f"series_cache 로드 실패 — {type(_exc).__name__}: {str(_exc)[:80]}"},)
+
 SERVICES = (
     {"name": "paper_ui", "port": 8080, "path": "/api/health"},
     {"name": "data_api", "port": 8090, "path": "/health"},
@@ -114,6 +139,9 @@ def judge_freshness(item: dict, last: Optional[str], now: datetime) -> dict:
     """항목 하나의 판정(순수). last는 날짜(YYYYMMDD·YYYY-MM-DD) 또는 ISO 시각."""
     out = {"name": item["name"], "kind": item["kind"], "last": last,
            "max_lag": item["max_lag"]}
+    if item["kind"] == "broken":
+        out.update(ok=False, lag=None, detail=item.get("detail", "점검 불가"))
+        return out
     if not last:
         out.update(ok=False, lag=None, detail="기록 없음")
         return out
@@ -135,6 +163,34 @@ def judge_freshness(item: dict, last: Optional[str], now: datetime) -> dict:
     ok = lag < item["max_lag"]
     out.update(ok=ok, lag=lag,
                detail=f"마지막 {last[:10]} · {lag}평일 전" + ("" if ok else f" ≥ {item['max_lag']}"))
+    return out
+
+
+def judge_coverage(item: dict, stats: Optional[dict]) -> dict:
+    """종목 일봉 커버리지 판정(순수). stats는 `series_cache.ohlcv_coverage`의 결과.
+
+    universe를 못 읽었거나 비었으면 **실패**다 — 0/0을 100%로 말하지 않는다.
+    """
+    out = {"name": item["name"], "kind": item["kind"], "max_lag": item["max_lag"],
+           "last": (stats or {}).get("newest")}
+    need = float(item.get("min_coverage", 0.9))
+    if not stats or not stats.get("universe"):
+        out.update(ok=False, lag=None, detail="universe 캐시 없음 — 커버리지를 잴 수 없다")
+        return out
+    ratio = stats["coverage"]
+    ok = ratio is not None and ratio >= need
+    detail = (f"{stats['fresh']}/{stats['universe']}종목({ratio:.0%})의 마지막 봉이 "
+              f"{item['max_lag']}평일 이내 · 최신 봉 {stats.get('newest') or '없음'}")
+    gaps = [f"{label} {stats.get(key, 0)}" for label, key in
+            (("낡음", "stale"), ("없음", "missing"), ("날짜 없음", "undated"))
+            if stats.get(key)]
+    if gaps:
+        detail += " · " + " · ".join(gaps)
+    if not ok:
+        detail += f" < {need:.0%}"
+        if stats.get("examples"):
+            detail += f" (예: {', '.join(stats['examples'][:3])})"
+    out.update(ok=ok, lag=None, coverage=ratio, detail=detail)
     return out
 
 
@@ -256,6 +312,12 @@ def last_of(item: dict, roots: dict[str, Path]) -> Optional[str]:
     """항목의 '마지막 기록'을 파일에서 읽는다. 없거나 깨지면 None."""
     root = roots[item["root"]]
     try:
+        if item["kind"] == "broken":
+            return None
+        if item["kind"] == "contract":
+            payload = _sc.load_latest(item["dataset"], root=root / "cache",
+                                      **item.get("params", {}))
+            return payload.get("last_obs") if payload else None
         if item["kind"] == "series":
             files = sorted(root.glob(item["glob"]))
             if not files:
@@ -283,6 +345,53 @@ def last_of(item: dict, roots: dict[str, Path]) -> Optional[str]:
         return mtime.isoformat(timespec="seconds") if item["kind"] == "mtime_h" else mtime.strftime("%Y%m%d")
     except Exception as exc:  # noqa: BLE001
         log.warning("%s 읽기 실패: %s", item["name"], exc)
+        return None
+
+
+def shadow_of(item: dict, roots: dict[str, Path]) -> Optional[dict]:
+    """시계열 캐시의 최신 파일이 더 긴 옛 파일을 가리고 있으면 그 내용. 아니면 None."""
+    try:
+        root = roots[item["root"]]
+        if item["kind"] == "series":
+            files = sorted(root.glob(item["glob"]))
+        elif (item["kind"] == "contract"
+              and _sc.contract(item["dataset"])["shape"] == "series"):
+            files = _sc.list_files(item["dataset"], root=root / "cache",
+                                   **item.get("params", {}))
+        else:
+            return None
+        return _sc.shadowed_history(files)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("%s 이력 길이 점검 실패: %s", item["name"], exc)
+        return None
+
+
+def apply_shadow(check: dict, shadow: Optional[dict]) -> dict:
+    """신선도 판정에 「이력이 가려졌다」를 얹는다(순수). 끝이 최신이어도 실패다."""
+    if not shadow:
+        return check
+    out = dict(check)
+    out["ok"] = False
+    out["shadow"] = shadow
+    out["detail"] = (f"{check.get('detail', '')} · 이력 가려짐: 최신 파일 "
+                     f"{shadow['latest_rows']}행 < {shadow['longest']} "
+                     f"{shadow['longest_rows']}행").strip(" ·")
+    return out
+
+
+def coverage_of(item: dict, roots: dict[str, Path], now: datetime) -> Optional[dict]:
+    """종목 일봉 커버리지를 캐시에서 잰다. universe를 못 읽으면 None."""
+    try:
+        cache = roots[item["root"]] / "cache"
+        universe = _sc.load_latest("universe", root=cache, market=item["universe"])
+        if not universe:
+            return None
+        tickers = [str(row[0]) for row in universe["instruments"]
+                   if isinstance(row, (list, tuple)) and row]
+        return _sc.ohlcv_coverage(tickers, now.strftime("%Y%m%d"), root=cache,
+                                  max_lag=item["max_lag"])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("%s 계산 실패: %s", item["name"], exc)
         return None
 
 
@@ -315,22 +424,61 @@ def lsof_listeners(port: int) -> Optional[list[dict]]:
     return parse_lsof(text)
 
 
+def ledger_checks() -> list[dict]:
+    """페이퍼 원장 불변식(현금·보유·재생·비중). 원장이 없으면 빈 목록."""
+    try:
+        import ledger_invariants
+        return ledger_invariants.run()
+    except Exception as exc:  # noqa: BLE001
+        return [{"name": "원장: 불변식 검사", "ok": False,
+                 "detail": f"{type(exc).__name__}: {str(exc)[:80]}"}]
+
+
+def backup_checks() -> list[dict]:
+    """Private DB의 복구 검증된 백업이 24시간 안에 있는가.
+
+    2026-11-12까지 이 조건은 **서비스 기동 조건**이었다 — 백업이 낡으면 8091·8080이
+    아예 뜨지 않았다(읽기까지 죽었다). 지금은 기동을 막지 않으므로, 낡았다는 사실은
+    여기서 말해야 한다. 안 그러면 아무도 모른다.
+    """
+    try:
+        import private_write_readiness as readiness
+        status = readiness.backup_freshness_status()
+    except Exception as exc:  # noqa: BLE001
+        return [{"name": "Private 백업 신선도", "ok": False,
+                 "detail": f"{type(exc).__name__}: {str(exc)[:80]}"}]
+    age = status.get("age_hours")
+    detail = str(status.get("detail") or "")
+    if age is not None:
+        detail = f"{detail} (가장 뒤처진 DB 기준 {age:.1f}시간 전)"
+    return [{"name": "Private 백업 신선도", "ok": bool(status.get("ok")), "detail": detail}]
+
+
 def probe(*, now: Optional[datetime] = None, roots: Optional[dict] = None,
           health: Callable[[dict], dict] = http_health,
           listeners: Callable[[int], Optional[list[dict]]] = lsof_listeners,
-          launchctl: Callable[[], str] = lambda: _run(["launchctl", "list"])) -> dict:
+          launchctl: Callable[[], str] = lambda: _run(["launchctl", "list"]),
+          ledger: Callable[[], list[dict]] = ledger_checks,
+          backup: Callable[[], list[dict]] = backup_checks) -> dict:
     """한 번 재서 기록 한 건(dict)을 만든다. 쓰지 않는다."""
     now = now or datetime.now()
     roots = roots or _roots()
     checks: list[dict] = []
     for item in FRESHNESS:
-        checks.append(judge_freshness(item, last_of(item, roots), now))
+        if item["kind"] == "ohlcv_coverage":
+            checks.append(judge_coverage(item, coverage_of(item, roots, now)))
+        else:
+            checks.append(apply_shadow(
+                judge_freshness(item, last_of(item, roots), now),
+                shadow_of(item, roots)))
     for svc in SERVICES:
         checks.append(health(svc))
         ls = listeners(svc["port"])
         if ls is not None:
             checks.append(judge_port(svc, ls))
     checks.extend(judge_launchd(parse_launchctl(launchctl())))
+    checks.extend(ledger())
+    checks.extend(backup())
     return {"at": now.isoformat(timespec="seconds"), "checks": checks,
             "n": len(checks), "failing": sorted(c["name"] for c in checks if not c["ok"])}
 

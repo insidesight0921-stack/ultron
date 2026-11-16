@@ -20,7 +20,6 @@ import time
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import urlencode
 from urllib.request import urlopen
 from urllib.error import URLError, HTTPError
 
@@ -61,7 +60,7 @@ def fetch_corp_codes(key: str) -> dict[str, dict]:
     반환: {stock_code: {"corp_code": ..., "corp_name": ..., "modify_date": ...}}
     """
     url = f"https://opendart.fss.or.kr/api/corpCode.xml?crtfc_key={key}"
-    print(f"DART corp_code 다운로드 중...", file=sys.stderr)
+    print("DART corp_code 다운로드 중...", file=sys.stderr)
     try:
         with urlopen(url, timeout=60) as r:
             zip_data = r.read()

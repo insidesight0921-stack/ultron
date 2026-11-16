@@ -75,7 +75,8 @@ def test_a_kept_verdict_sends_nothing():
     idx = body.find('"keep"')
     assert idx > 0
     tail = body[idx:idx + 700]
-    assert "send_message" not in tail
+    # 2026-11-12: 발송은 공용 `_broadcast`로 옮겼다 — 둘 다 없어야 한다.
+    assert "send_message" not in tail and "_broadcast" not in tail
 
 
 def test_approval_goes_through_validation_not_straight_to_the_ledger():

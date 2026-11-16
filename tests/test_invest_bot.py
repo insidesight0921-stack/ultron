@@ -7,9 +7,7 @@ pykrx HTTP 호출(_fetch_ohlcv_raw / _fetch_ticker_map_raw)은 monkeypatch로
 """
 from __future__ import annotations
 
-import math
 import os
-from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -292,13 +290,15 @@ def test_resolve_ticker_data_api_failure_falls_back(monkeypatch):
 
 
 def test_fetch_ohlcv_uses_data_api_before_collector(monkeypatch):
+    today = ib.datetime.now().strftime("%Y%m%d")
+
     class FakeClient:
         def latest_ohlcv(self, ticker):
             return {
                 "ticker": ticker,
-                "as_of": "20260821",
+                "as_of": today,
                 "series": {
-                    "date": ["20260820", "20260821"],
+                    "date": ["20260820", today],
                     "close": [70000, 71000],
                     "volume": [10, 20],
                 },
@@ -549,3 +549,71 @@ def test_disk_cache_force_refresh_ignores_disk(monkeypatch, tmp_path):
 
     m = ib.get_ticker_map(force_refresh=True)
     assert m == fresh
+
+
+# ─── 기준일을 말하고, 낡았으면 경고한다 (2026-11-12) ────────────
+
+
+class _OldCacheClient:
+    """마지막 봉이 몇 주 전인 캐시 — 예전에는 이것으로 「사도 돼?」에 답했다."""
+
+    def latest_ohlcv(self, ticker):
+        return {"ticker": ticker, "as_of": "20261020",
+                "series": {"date": ["20261019", "20261020"], "close": [70000, 71000],
+                           "volume": [10, 20]}}
+
+
+def _dated_frame(last_day: str, n: int = 130):
+    import pandas as pd
+    end = pd.Timestamp(last_day)
+    idx = pd.bdate_range(end=end, periods=n)
+    return pd.DataFrame({"종가": [70000 + i * 10 for i in range(n)],
+                         "거래량": [1000] * n}, index=idx)
+
+
+def test_a_cache_that_fell_behind_is_refreshed_from_the_collector(monkeypatch):
+    seen = []
+    monkeypatch.setenv("AI_AGENT_DATA_API_ENABLED", "1")
+    monkeypatch.setattr(ib, "_DATA_API_CLIENT", _OldCacheClient())
+    monkeypatch.setattr(ib, "_fetch_ohlcv_raw",
+                        lambda t, s, e: seen.append(t) or _dated_frame(e))
+    frame = ib.fetch_ohlcv("005930", days=2)
+    assert seen == ["005930"]
+    assert ib.frame_last_obs(frame) != "20261020"
+
+
+def test_when_the_refresh_fails_the_old_cache_is_shown_with_a_warning(monkeypatch):
+    def boom(*args):
+        raise RuntimeError("KRX down")
+
+    monkeypatch.setenv("AI_AGENT_DATA_API_ENABLED", "1")
+    monkeypatch.setattr(ib, "_DATA_API_CLIENT", _OldCacheClient())
+    monkeypatch.setattr(ib, "_fetch_ohlcv_raw", boom)
+    monkeypatch.setattr(ib, "resolve_ticker", lambda q: ("005930", "삼성전자"))
+
+    result = ib.analyze("삼성전자")
+
+    assert result["as_of"] == "20261020" and result["stale"] is True
+    text = ib.format_analysis(result)
+    assert "기준일: 2026-10-20" in text
+    assert "최신이 아닙니다" in text and "현재 상태가 아닙니다" in text
+
+
+def test_a_fresh_analysis_states_its_date_without_a_warning(monkeypatch):
+    today = ib.datetime.now().strftime("%Y%m%d")
+    monkeypatch.setattr(ib, "resolve_ticker", lambda q: ("005930", "삼성전자"))
+    monkeypatch.setattr(ib, "_fetch_ohlcv_raw", lambda t, s, e: _dated_frame(today))
+    result = ib.analyze("삼성전자")
+    assert result["stale"] is False and result["as_of"] is not None
+    text = ib.format_analysis(result)
+    assert "기준일: " in text and "최신이 아닙니다" not in text
+
+
+def test_bars_without_dates_are_reported_as_unverifiable(monkeypatch):
+    import pandas as pd
+    monkeypatch.setattr(ib, "resolve_ticker", lambda q: ("005930", "삼성전자"))
+    monkeypatch.setattr(ib, "_fetch_ohlcv_raw",
+                        lambda t, s, e: pd.DataFrame({"종가": [70000 + i for i in range(130)]}))
+    result = ib.analyze("삼성전자")
+    assert result["as_of"] is None and result["stale"] is True
+    assert "기준일 없음" in ib.format_analysis(result)

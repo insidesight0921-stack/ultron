@@ -37,7 +37,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -548,6 +547,10 @@ def refresh(signal_path=None, outcome_path=None, *,
         sym = yf_symbol_for(rec)
         if sym not in series_cache:
             series_cache[sym] = fetch(sym)
+            # 코스닥 종목은 `.KQ`다 — `.KS`가 비면 한 번 더 묻는다. 예전에는 코스닥
+            # 신호가 결과 평가에서 조용히 빠졌다.
+            if not series_cache[sym] and sym.endswith(".KS"):
+                series_cache[sym] = fetch(sym[:-3] + ".KQ")
         series = series_cache[sym]
         if not series:
             continue

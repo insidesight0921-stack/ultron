@@ -22,6 +22,7 @@ KRX 거래일 달력(KOSPI 지수 캐시의 날짜열)로 역산해 붙이며, �
 """
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 from typing import Iterable, Optional
@@ -40,11 +41,32 @@ def _day(value) -> str:
     return str(value or "")[:10].replace("-", "")
 
 
+def effective_day(day: str, calendar: list[str]) -> Optional[str]:
+    """거래가 **자산에 반영되는 거래일** — 체결일 이후(당일 포함) 첫 달력일(순수).
+
+    `calendar`는 오름차순이어야 한다. 달력이 체결일보다 먼저 끝나면 None.
+    """
+    i = bisect.bisect_left(calendar, day)
+    return calendar[i] if i < len(calendar) else None
+
+
+def unapplied_trades(trades: Iterable[dict], calendar: list[str]) -> int:
+    """달력이 끝난 **뒤**의 거래 수(순수). 0이 아니면 곡선 끝이 원장보다 낡았다."""
+    cal = sorted(calendar or [])
+    return sum(1 for t in trades
+               if effective_day(_day(t.get("executed_at")), cal) is None)
+
+
 def replay(trades: Iterable[dict], calendar: list[str], seeds: dict) -> list[dict]:
     """거래 기록 → 거래일별 {date, slot: {cash, holdings}}(순수).
 
     첫 거래일부터 시작한다. 그 전 구간은 자산이 움직이지 않아 수익률 0인 날만 늘리고,
     그러면 변동성이 낮아져 샤프가 부풀어 오른다.
+
+    **달력에 없는 날의 거래는 다음 거래일에 반영한다.** 예전에는 달력 날짜와 체결
+    날짜가 정확히 같을 때만 적용해, 주말·공휴일 날짜로 찍힌 거래가 어느 날에도
+    들어가지 않았다 — 매수가 빠지면 곡선이 원가 전액만큼 과대, 매도가 빠지면 보유가
+    영원히 남았다. 수동 주문과 청산에는 장중 게이트가 없어 그런 거래가 생길 수 있다.
     """
     trades = sorted(trades, key=lambda t: (_day(t.get("executed_at")),
                                            str(t.get("executed_at") or ""),
@@ -52,16 +74,20 @@ def replay(trades: Iterable[dict], calendar: list[str], seeds: dict) -> list[dic
     if not trades or not calendar:
         return []
 
-    first = _day(trades[0].get("executed_at"))
-    days = [d for d in calendar if d >= first]
-    if not days:
+    cal = sorted(calendar)
+    first = effective_day(_day(trades[0].get("executed_at")), cal)
+    if first is None:
         return []
+    days = [d for d in cal if d >= first]
 
     cash = {slot: float(seed) for slot, seed in seeds.items()}
     holdings: dict[str, dict[str, int]] = {slot: {} for slot in seeds}
     by_day: dict[str, list[dict]] = {}
     for t in trades:
-        by_day.setdefault(_day(t.get("executed_at")), []).append(t)
+        day = effective_day(_day(t.get("executed_at")), cal)
+        if day is None:
+            continue          # 달력이 먼저 끝났다 — `unapplied_trades`가 센다
+        by_day.setdefault(day, []).append(t)
 
     out = []
     for d in days:
@@ -91,6 +117,28 @@ def replay(trades: Iterable[dict], calendar: list[str], seeds: dict) -> list[dic
     return out
 
 
+def anchor_frame(frames: list[dict], calendar: list[str], seeds: dict) -> Optional[dict]:
+    """첫 거래일 **직전 거래일**의 상태 — 전 슬롯이 시드 현금, 보유 없음(순수).
+
+    수익률·MDD·샤프의 기준점을 시드에 둔다. 이 점이 없으면 곡선이 첫 거래일 **종가**에서
+    시작해, 그날의 수수료와 당일 손익이 수익률에서 통째로 빠진다(2026-08-29 기록:
+    곡선 첫날이 시드와 약 0.9% 달랐다). 화면은 "시드 기준"이라고 쓰는데 실제 기준은
+    첫날 종가였다.
+
+    수익률 0인 날을 늘리는 것이 아니다 — 이 점에서 첫 거래일까지의 수익률은
+    **첫날에 실제로 일어난 손익**이다. 달력에 그 전날이 없으면 None(기준점 없음).
+    """
+    if not frames or not seeds:
+        return None
+    cal = sorted(calendar or [])
+    i = bisect.bisect_left(cal, frames[0]["date"])
+    if i <= 0:
+        return None
+    return {"date": cal[i - 1],
+            "slots": {slot: {"cash": float(seed), "holdings": {}}
+                      for slot, seed in seeds.items()}}
+
+
 # ─── 평가 (순수) ─────────────────────────────────────
 
 
@@ -116,7 +164,11 @@ def build(trades: Iterable[dict], calendar: list[str], seeds: dict,
     series_by_ticker: {ticker: {YYYYMMDD: close}}
     반환: {days: [{date, total, slots:{...}}], coverage, missing_days, missing_tickers}
     """
+    trades = list(trades)
     frames = replay(trades, calendar, seeds)
+    anchor = anchor_frame(frames, calendar, seeds)
+    if anchor is not None:
+        frames = [anchor] + frames
     days, missing_days = [], []
     missing_tickers: dict[str, int] = {}
     for frame in frames:
@@ -146,6 +198,8 @@ def build(trades: Iterable[dict], calendar: list[str], seeds: dict,
         "missing_days": missing_days,
         "missing_tickers": dict(sorted(missing_tickers.items(),
                                        key=lambda kv: -kv[1])[:10]),
+        "anchored": anchor is not None,
+        "unapplied_trades": unapplied_trades(trades, calendar),
     }
 
 
@@ -260,6 +314,10 @@ def evaluate(curve: dict, bench: dict, *, rf_annual: float = 0.0,
         "rf_annual": rf_annual,
         "usable": not reasons,
         "reasons": reasons,
+        # 기준점이 시드인가(첫 거래일 직전 거래일에 시드 점을 넣었는가).
+        "anchored": bool(curve.get("anchored")),
+        # 달력이 끝난 뒤의 거래 — 0이 아니면 곡선 끝이 원장보다 낡았다.
+        "unapplied_trades": int(curve.get("unapplied_trades") or 0),
         "series": [{"date": d, "port": p, "bench": m}
                    for d, p, m in zip(dates, port, marks)],
     }
@@ -312,6 +370,11 @@ def format_report(ev: dict) -> str:
         f"{'' if ev['rf_annual'] else ' · 무위험수익률 미차감'}",
         f"  베타     {fmt(ev['beta'], '')}   알파(연환산) {fmt(ev['alpha'])}",
     ]
+    if not ev.get("anchored", True):
+        lines.append("  ※ 첫 거래일 전의 달력이 없어 기준점이 시드가 아니라 첫날 종가입니다.")
+    if ev.get("unapplied_trades"):
+        lines.append(f"  ※ 달력이 끝난 뒤의 거래 {ev['unapplied_trades']}건은 아직 "
+                     f"곡선에 없습니다 — 지수 캐시가 낡았습니다.")
     if ev["missing_days"]:
         lines.append(f"  ※ 가격을 모르는 종목이 있어 건너뛴 날 {ev['missing_days']}일 "
                      f"— 직전 값으로 메우지 않았습니다.")
@@ -339,8 +402,10 @@ def load_inputs(db_path=None) -> tuple[list[dict], list[str], dict, dict, dict]:
     seed_total = 0.0
     try:
         import sqlite3
-        con = sqlite3.connect(str(db_path or paper_db.DEFAULT_DB_PATH))
-        row = con.execute("SELECT seed_capital FROM portfolios LIMIT 1").fetchone()
+        from contextlib import closing
+
+        with closing(sqlite3.connect(str(db_path or paper_db.DEFAULT_DB_PATH))) as con:
+            row = con.execute("SELECT seed_capital FROM portfolios LIMIT 1").fetchone()
         seed_total = float(row[0]) if row else 0.0
     except Exception as e:  # noqa: BLE001
         log.warning("시드 자본 조회 실패: %s", e)

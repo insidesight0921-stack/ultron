@@ -178,7 +178,28 @@ def test_collect_ohlcv_keeps_public_series_and_owns_cache_write(tmp_path):
         "close": [70000.0, 71000.0],
         "date": ["20260821", "20260822"],
         "volume": [1.0, 2.0],
+        "last_obs": "20260822",
     }
+
+
+def test_ohlcv_last_obs_is_the_last_bar_not_the_request_date(tmp_path):
+    """상류가 멈추면 요청일(as_of)은 오늘인데 마지막 봉은 3주 전이다."""
+    frame = pd.DataFrame(
+        {"Close": [70000, 71000]},
+        index=pd.to_datetime(["2026-09-16", "2026-09-17"]),
+    )
+    payload = collector.collect_ohlcv(
+        "005930", "20250901", "20261008", ohlcv_dir=tmp_path,
+        fetcher=lambda ticker, start, end: frame,
+    )
+    assert payload["as_of"] == "20261008"
+    assert payload["last_obs"] == "20260917"
+    saved = json.loads((tmp_path / "005930_20261008.json").read_text(encoding="utf-8"))
+    assert saved["last_obs"] == "20260917"
+
+    import series_cache as sc
+    ok, reason = sc.require_fresh(payload, "ohlcv", "20261008")
+    assert not ok and "20260917" in reason
 
 
 def test_collect_ticker_map_filters_and_owns_atomic_cache_write(tmp_path):
@@ -563,3 +584,204 @@ def test_vix_lagging_by_the_us_close_is_not_a_stale_warning(caplog):
         warned = collector.warn_if_stale({"name": "VIX", "stale_weekdays": 3, "last": "x"},
                                          threshold=collector.VIX_STALE_WARN_WEEKDAYS)
     assert not warned and caplog.text == ""
+
+
+# ─── 지수 수집 실패가 나머지를 멈췄다 (2026-11-12) ──
+
+
+def test_a_failing_index_collection_does_not_break_the_public_run(monkeypatch, tmp_path):
+    """KOSPI 지수 소스가 죽은 날에도 flow·VIX·ticker map은 수집된다.
+
+    예전에는 지수 수집만 try 밖에 있어 그날 수집이 통째로 사라졌다.
+    """
+    def boom(root):
+        raise collector.MarketCollectionError("FDR KS11 빈 응답")
+
+    monkeypatch.setattr(collector, "collect_all", boom)
+    monkeypatch.setattr(collector, "collect_flow_daily",
+                        lambda **k: {"dataset": "flow", "last": None, "stale_weekdays": None})
+    monkeypatch.setattr(collector, "collect_vix_daily",
+                        lambda **k: {"dataset": "vix", "last": None, "stale_weekdays": None})
+    monkeypatch.setattr(collector, "collect_ticker_map", lambda **k: {"005930": "삼성전자"})
+    monkeypatch.setattr(collector, "collect_factor_snapshot",
+                        lambda m, **k: (_ for _ in ()).throw(RuntimeError("skip")))
+    monkeypatch.setattr(collector, "collect_universe",
+                        lambda m, **k: (_ for _ in ()).throw(RuntimeError("skip")))
+
+    out = collector.collect_all_public(root=tmp_path)
+
+    datasets = [s["dataset"] for s in out]
+    assert {"flow", "vix", "ticker_map"} <= set(datasets)
+    failed = [s for s in out if s.get("status") == "error"]
+    assert [s["dataset"] for s in failed] == ["indices"]
+    assert "FDR KS11" in failed[0]["detail"]
+
+
+def test_an_isolated_failure_still_fails_the_run_exit_code(monkeypatch, capsys):
+    """격리했다고 조용히 넘어가면 운영 감시가 못 본다 — 종료 코드는 1이다."""
+    monkeypatch.setattr(collector, "collect_all_public", lambda: [
+        {"dataset": "indices", "status": "error", "detail": "x"},
+        {"dataset": "flow", "last": "20261111"}])
+    monkeypatch.setattr("sys.argv", ["market_data_collector.py"])
+    assert collector.main() == 1
+    monkeypatch.setattr(collector, "collect_all_public", lambda: [
+        {"dataset": "flow", "last": "20261111"}])
+    assert collector.main() == 0
+    capsys.readouterr()
+
+
+# ─── 16:20 진입점 한 바퀴 + 외부 호출 보호 (2026-11-12) ─────────────
+#
+# 원시 외부 호출(FinanceDataReader·pykrx·KRX OPEN API·소급 함수)만 가짜로 바꾸고
+# `collect_all_public`과 CLI `main`을 끝까지 돌린다. 네트워크·실제 캐시 없음.
+
+
+def _fake_sources(monkeypatch, *, today=None, fdr_reader=None, fundamentals=None):
+    import types
+
+    import collect_history
+    import krx_openapi
+
+    today = today or collector.datetime.now().strftime("%Y%m%d")
+    days = pd.bdate_range(end=pd.Timestamp(today), periods=30)
+    if days[-1].strftime("%Y%m%d") != today:            # 주말에 돌아도 꼬리 메움이 없게
+        days = days.append(pd.DatetimeIndex([pd.Timestamp(today)]))
+
+    def reader(symbol, start, end):
+        return pd.DataFrame({"Close": [2500.0 + i for i in range(len(days))]}, index=days)
+
+    fdr = types.ModuleType("FinanceDataReader")
+    fdr.DataReader = fdr_reader or reader
+    monkeypatch.setitem(sys.modules, "FinanceDataReader", fdr)
+
+    stock = types.SimpleNamespace(
+        get_market_ticker_list=lambda day, market="KOSPI": (
+            ["005930", "000660"] if market == "KOSPI" else ["196170"]),
+        get_market_ticker_name=lambda ticker: {"005930": "삼성전자", "000660": "SK하이닉스",
+                                               "196170": "알테오젠"}[ticker],
+        get_market_fundamental_by_ticker=fundamentals or (lambda day, market="KOSPI": pd.DataFrame(
+            {"BPS": [50000.0], "PER": [12.0], "PBR": [1.2], "EPS": [4000.0],
+             "DPS": [0.0], "DIV": [0.0]},
+            index=["005930" if market == "KOSPI" else "196170"])),
+        get_market_cap_by_ticker=lambda day, market="KOSPI": pd.DataFrame(
+            {"시가총액": [4e15]}, index=["005930" if market == "KOSPI" else "196170"]),
+        get_index_portfolio_deposit_file=lambda code, day: (
+            ["005930", "000660"] if code == "1028" else ["196170"]),
+    )
+    pykrx = types.ModuleType("pykrx")
+    pykrx.stock = stock
+    monkeypatch.setitem(sys.modules, "pykrx", pykrx)
+
+    monkeypatch.setattr(krx_openapi, "_auth_key", lambda: "test-key")
+    monkeypatch.setattr(krx_openapi, "fetch_vkospi",
+                        lambda day: {"value": 20.5, "date": day, "reason": ""})
+    monkeypatch.setattr(collect_history, "backfill_flow",
+                        lambda n: {"item": "flow", "n": n, "range": ("20261001", today)})
+    monkeypatch.setattr(collect_history, "backfill_vix",
+                        lambda n: {"item": "vix", "n": n, "range": ("20261001", today)})
+    return today
+
+
+def test_the_scheduled_entry_point_collects_every_dataset_end_to_end(tmp_path, monkeypatch):
+    today = _fake_sources(monkeypatch)
+
+    out = collector.collect_all_public(root=tmp_path)
+
+    assert not [s for s in out if s.get("status") == "error"]
+    by = {}
+    for row in out:
+        by.setdefault(row["dataset"], []).append(row)
+    assert {r["name"] for r in by["market_index"]} == {"KOSPI", "VKOSPI"}
+    assert all(r["last"] == today and r["stale_weekdays"] == 0 for r in by["market_index"])
+    assert by["flow"][0]["last"] == today and by["vix"][0]["last"] == today
+    assert by["ticker_map"][0]["rows"] == 3
+    assert {r["market"] for r in by["factors"]} == {"KOSPI", "KOSDAQ"}
+    assert {r["market"]: r["rows"] for r in by["universe"]} == {
+        "KOSPI200": 2, "KOSDAQ150": 1, "KOSPI200+KOSDAQ150": 3}
+    cache = tmp_path / "cache"
+    assert (cache / "indices" / f"market_index_KOSPI_{today}.json").exists()
+    assert (cache / "factors" / f"factor_snapshot_KOSDAQ_{today}.json").exists()
+    assert json.loads((cache / f"ticker_map_{today}.json").read_text(encoding="utf-8")) == {
+        "005930": "삼성전자", "000660": "SK하이닉스", "196170": "알테오젠"}
+
+
+def test_the_cli_main_prints_the_summary_and_exits_zero(tmp_path, monkeypatch, capsys):
+    _fake_sources(monkeypatch)
+    real = collector.collect_all_public
+    monkeypatch.setattr(collector, "collect_all_public", lambda: real(root=tmp_path))
+    monkeypatch.setattr("sys.argv", ["market_data_collector.py"])
+
+    assert collector.main() == 0
+
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert {row["dataset"] for row in summary} == {
+        "market_index", "flow", "vix", "ticker_map", "factors", "universe"}
+
+
+def test_a_dead_index_source_is_one_error_row_and_the_rest_still_collects(
+        tmp_path, monkeypatch):
+    def dead(symbol, start, end):
+        raise ConnectionError("FDR down")
+
+    _fake_sources(monkeypatch, fdr_reader=dead)
+
+    out = collector.collect_all_public(root=tmp_path)
+
+    failed = [s for s in out if s.get("status") == "error"]
+    assert [s["dataset"] for s in failed] == ["indices"]
+    assert "fdr:KS11 error" in failed[0]["detail"] and "FDR down" in failed[0]["detail"]
+    assert {"flow", "vix", "ticker_map", "factors", "universe"} <= {s["dataset"] for s in out}
+
+
+def test_a_hung_source_cannot_hold_the_whole_collection(tmp_path, monkeypatch):
+    """pykrx에는 시간 제한이 없다 — 응답 없는 호출 하나가 16:20 수집 전체를 붙잡았다."""
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def hang(day, market="KOSPI"):
+        release.wait(30)
+        return pd.DataFrame()
+
+    _fake_sources(monkeypatch, fundamentals=hang)
+    monkeypatch.setitem(collector.FETCH_TIMEOUTS, "fundamental", 0.05)
+    started = time.monotonic()
+    try:
+        out = collector.collect_all_public(root=tmp_path)
+        waited = time.monotonic() - started
+    finally:
+        release.set()
+
+    assert waited < 10
+    datasets = {s["dataset"] for s in out}
+    assert "factors" not in datasets                    # 멈춘 데이터셋만 빠진다
+    assert {"market_index", "flow", "vix", "ticker_map", "universe"} <= datasets
+
+
+def test_a_guarded_call_says_whether_it_timed_out_or_raised():
+    import threading
+
+    release = threading.Event()
+    try:
+        with pytest.raises(collector.MarketCollectionError, match="t:hang timeout"):
+            collector._guarded("t:hang", release.wait, 30, timeout=0.05)
+    finally:
+        release.set()
+    with pytest.raises(collector.MarketCollectionError, match="t:err error: ZeroDivisionError"):
+        collector._guarded("t:err", lambda: 1 / 0, timeout=1)
+    assert collector._guarded("t:empty", lambda: [], timeout=1) == []     # 빈 응답은 값 그대로
+
+
+def test_a_hung_quiet_fetch_does_not_swallow_the_collectors_own_output(capsys):
+    """redirect_stdout 시절이라면 버려진 스레드가 stdout을 쥔 채 요약 JSON이 사라진다."""
+    import threading
+
+    release = threading.Event()
+    try:
+        with pytest.raises(collector.MarketCollectionError):
+            collector._guarded("t:quiet-hang", release.wait, 30, timeout=0.05)
+        print('[{"dataset": "flow"}]')
+        assert '"dataset": "flow"' in capsys.readouterr().out
+    finally:
+        release.set()

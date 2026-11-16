@@ -10,9 +10,7 @@ LLM 호출(_chat) + RAG 검색(retrieve)은 모두 monkeypatch로 가짜화.
   - render_merged_wiki: 📖 내용 섹션만 교체, 다른 섹션 보존
 """
 from __future__ import annotations
-from pathlib import Path
 
-import pytest
 
 import learning_bot as lb
 

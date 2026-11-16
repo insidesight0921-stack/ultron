@@ -43,7 +43,10 @@ BOT_CODE = _code_only(BOT)
 
 def test_the_buy_paths_use_the_budget_helper():
     """예전 식 `현금 / len(results)`가 남아 있으면 규칙이 우회된다."""
-    assert BOT.count("_equity_budget(") >= 3          # 정의 1 + 호출 2
+    # 2026-11-12: 키움·콴텍 승인 콜백의 실행 흐름이 `rebalance_exec.run_approval` 한 벌로 합쳐졌다.
+    assert BOT.count("_equity_budget(") >= 2          # 정의 1 + 흐름에 넘기는 곳 1
+    flow = (SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8")
+    assert "deps.equity_budget, cash_after, positions_after" in flow
     assert "slot_cap / len ( results )" not in BOT_CODE
     assert "available_cap / len ( new_recs )" not in BOT_CODE
 
@@ -74,7 +77,10 @@ def test_the_budget_helper_falls_back_instead_of_blocking_buys():
 
 
 def test_the_second_pass_is_applied_in_both_paths():
-    assert BOT.count("_apply_second_pass(") >= 3      # 정의 1 + 호출 2
+    # 2026-11-12: 흐름이 한 벌이라 호출도 한 곳이다(rebalance_exec).
+    assert BOT.count("_apply_second_pass(") >= 2      # 정의 1 + 흐름에 넘기는 곳 1
+    flow = (SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8")
+    assert flow.count("deps.apply_second_pass(resolved, alloc_per, budget, source)") == 1
 
 
 def test_the_budget_log_uses_fstrings_not_percent_comma():
@@ -122,7 +128,6 @@ def test_the_vkospi_term_reaches_the_budget():
 def test_a_stale_vkospi_is_dropped_not_used():
     """수집이 멈추면 캐시는 '조용한 옛날 값'을 계속 준다 — 그게 더 위험하다."""
     import sys
-    from pathlib import Path as _P
     sys.path.insert(0, str(SCRIPTS))
     import proxy_indicators as pi
     assert pi.VKOSPI_STALE_DAYS <= 7

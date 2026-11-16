@@ -77,9 +77,41 @@ def test_is_due_daily_match():
     assert sch.is_due(_sched(), now) is True
 
 
-def test_is_due_wrong_time():
-    now = datetime(2026, 6, 9, 8, 1)
+def test_is_due_before_time():
+    now = datetime(2026, 6, 9, 7, 59)
     assert sch.is_due(_sched(), now) is False
+
+
+def test_is_due_catches_up_after_a_missed_tick():
+    """**2026-11-12.** 정확한 분에만 발화해, 틱이 한 번 밀리면 그날은 끝이었다."""
+    assert sch.is_due(_sched(), datetime(2026, 6, 9, 8, 1)) is True
+    assert sch.is_due(_sched(), datetime(2026, 6, 9, 10, 59)) is True
+    # 이미 돈 날은 뒤늦은 틱에도 다시 돌지 않는다
+    assert sch.is_due(_sched(last_fired="2026-06-09"),
+                      datetime(2026, 6, 9, 8, 1)) is False
+
+
+def test_is_due_gives_up_past_the_catchup_window():
+    edge = datetime(2026, 6, 9, 8, 0)
+    from datetime import timedelta
+    assert sch.is_due(_sched(), edge + timedelta(minutes=sch.CATCHUP_MINUTES)) is True
+    assert sch.is_due(_sched(), edge + timedelta(minutes=sch.CATCHUP_MINUTES + 1)) is False
+
+
+def test_is_due_registered_after_todays_time_starts_tomorrow():
+    """8시 작업을 14시에 등록했다고 바로 보내지 않는다."""
+    late = _sched(time="08:00", created="2026-06-09 08:30")
+    assert sch.is_due(late, datetime(2026, 6, 9, 8, 31)) is False
+    assert sch.is_due(late, datetime(2026, 6, 10, 8, 0)) is True
+    # 지정 시각 전에 등록했으면 오늘 놓친 틱도 따라잡는다
+    early = _sched(time="08:00", created="2026-06-09 07:00")
+    assert sch.is_due(early, datetime(2026, 6, 9, 8, 5)) is True
+
+
+def test_is_due_rejects_impossible_times():
+    for bad in ("25:00", "12:60", "8시", "", None):
+        assert sch.is_due(_sched(time=bad), datetime(2026, 6, 9, 8, 0)) is False
+    assert sch.parse_hhmm("23:59") == 23 * 60 + 59
 
 
 def test_is_due_disabled():

@@ -54,6 +54,12 @@ plotly>=5.20         # 모의투자 사이트 차트
 pytest>=8.0
 black>=24.0
 ruff>=0.5
-yfinance  # v3.40 signal_bot 1시간봉 (Korean ETF intraday)
-feedparser  # v3.41 news_bot RSS 파싱
-finance-datareader  # v3.40 signal_bot ETF 코드 확인용
+yfinance>=1.4            # v3.40 signal_bot 1시간봉 (Korean ETF intraday)
+finance-datareader>=0.9.202  # v3.40 signal_bot ETF 코드 확인용
+
+# 선택 — **운영 환경(.venv)에는 설치돼 있지 않다**(2026-11-12 확인). news_bot은
+# feedparser가 없으면 stdlib 파서로 돈다. 설치하면 운영과 다른 파서 경로를 타므로,
+# 재현이 목적이면 넣지 않는다.
+# feedparser>=6.0
+
+# 정확한 버전은 requirements.lock (pip freeze) 참조.

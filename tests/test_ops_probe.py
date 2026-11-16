@@ -174,6 +174,8 @@ def _fake_probe_kw(roots, listeners_by_port=None):
         health=lambda svc: {"name": f"{svc['name']} health", "ok": True, "detail": "HTTP 200"},
         listeners=lambda port: (listeners_by_port or {}).get(port, [{"command": "Python", "pid": "1", "name": "x"}]),
         launchctl=lambda: "PID\tStatus\tLabel\n-\t0\tcom.hyunjun.ai-agent.paper\n",
+        ledger=lambda: [],        # 운영 원장을 읽지 않는다(hermetic)
+        backup=lambda: [],        # 운영 백업 폴더를 읽지 않는다
     )
 
 
@@ -215,3 +217,185 @@ def test_probe_does_not_write_anything(tmp_path):
     roots = _roots(tmp_path)
     op.probe(**_fake_probe_kw(roots))
     assert list(roots["state"].iterdir()) == []
+
+
+def test_ledger_invariants_are_part_of_the_probe(tmp_path):
+    """원장이 스스로와 어긋나면 운영 감시가 말한다 — 다른 추적 중에 우연히 찾지 않는다."""
+    roots = _roots(tmp_path)
+    kw = _fake_probe_kw(roots)
+    kw["ledger"] = lambda: [
+        {"name": "원장: 슬롯 현금 = 시드 + 거래 합", "ok": False,
+         "detail": "키움: DB가 +5,000,000원"}]
+    cur = op.probe(**kw)
+    assert "원장: 슬롯 현금 = 시드 + 거래 합" in cur["failing"]
+
+
+def test_the_default_ledger_check_never_raises(monkeypatch):
+    """감시는 죽지 않고 이유를 말한다."""
+    import ledger_invariants
+
+    def boom():
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(ledger_invariants, "run", boom)
+    out = op.ledger_checks()
+    assert out and out[0]["ok"] is False and "RuntimeError" in out[0]["detail"]
+
+
+# ─── 계약표에서 만든 행 (2026-11-12) ──────────────────
+#
+# 팩터·universe·원/달러·종목 일봉은 감시 대상이 아니었다. 문턱은 series_cache
+# 계약표 한 곳에 있고, 여기 행은 그 표에서 만들어진다.
+
+
+def _item(name):
+    return next(i for i in op.FRESHNESS if i["name"] == name)
+
+
+def _cache(roots):
+    d = roots["shareable"] / "cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def test_the_probe_thresholds_match_the_contract_table():
+    import series_cache as sc
+
+    pairs = {"KOSPI 지수 캐시": "index_kospi", "VKOSPI 지수 캐시": "index_vkospi",
+             "외국인 순매수 이력": "flow", "VIX 이력": "vix"}
+    for name, dataset in pairs.items():
+        assert _item(name)["max_lag"] == sc.CONTRACTS[dataset]["probe_max_lag"], name
+        assert _item(name)["glob"] == f"cache/{sc.CONTRACTS[dataset]['subdir']}/" \
+                                      f"{sc.CONTRACTS[dataset]['glob']}", name
+    for row in sc.probe_items():
+        assert _item(row["name"]) == row            # 계약표의 행이 그대로 올라와 있다
+
+
+def test_factors_universe_fx_and_ohlcv_are_now_registered():
+    names = {i["name"] for i in op.FRESHNESS}
+    assert {"팩터 스냅샷 KOSPI", "팩터 스냅샷 KOSDAQ", "universe KOSPI200",
+            "원/달러 이력", "종목 일봉 커버리지(KOSPI200)"} <= names
+
+
+def test_a_contract_row_reads_the_last_observation_not_the_file_name(tmp_path):
+    roots = _roots(tmp_path)
+    fx = _cache(roots) / "fx"
+    fx.mkdir()
+    (fx / "usdkrw_20261008.json").write_text(json.dumps(
+        {"as_of": "20261008", "series": {"date": ["20260916", "20260917"],
+                                         "close": [1380.0, 1381.0]}}), encoding="utf-8")
+    assert op.last_of(_item("원/달러 이력"), roots) == "20260917"
+
+    factors = _cache(roots) / "factors"
+    factors.mkdir()
+    (factors / "factor_snapshot_KOSPI_20261007.json").write_text(json.dumps(
+        {"market": "KOSPI", "as_of": "20261007", "fundamentals": {}, "market_caps": {}}),
+        encoding="utf-8")
+    got = op.judge_freshness(_item("팩터 스냅샷 KOSPI"),
+                             op.last_of(_item("팩터 스냅샷 KOSPI"), roots), NOW)
+    assert got["ok"] is True and got["lag"] == 1
+    assert op.last_of(_item("팩터 스냅샷 KOSDAQ"), roots) is None      # 없는 것은 없다고
+
+
+def test_a_frozen_factor_snapshot_is_caught():
+    got = op.judge_freshness(_item("팩터 스냅샷 KOSPI"), "20260917", NOW)
+    assert got["ok"] is False and got["lag"] == 15
+
+
+def test_coverage_is_judged_by_the_last_bar_and_the_minimum_share():
+    item = _item("종목 일봉 커버리지(KOSPI200)")
+    ok = op.judge_coverage(item, {"universe": 200, "fresh": 190, "stale": 6, "missing": 4,
+                                  "undated": 0, "coverage": 0.95, "newest": "20261005",
+                                  "examples": []})
+    assert ok["ok"] is True and "190/200" in ok["detail"] and "낡음 6" in ok["detail"]
+    bad = op.judge_coverage(item, {"universe": 200, "fresh": 120, "stale": 80, "missing": 0,
+                                   "undated": 0, "coverage": 0.6, "newest": "20261005",
+                                   "examples": ["005930(20260917)"]})
+    assert bad["ok"] is False and "< 90%" in bad["detail"] and "005930(20260917)" in bad["detail"]
+
+
+def test_an_unreadable_universe_fails_the_coverage_row_instead_of_passing_it():
+    item = _item("종목 일봉 커버리지(KOSPI200)")
+    assert op.judge_coverage(item, None)["ok"] is False
+    assert op.judge_coverage(item, {"universe": 0, "coverage": None})["ok"] is False
+
+
+def test_the_probe_measures_coverage_from_the_cache(tmp_path):
+    roots = _roots(tmp_path)
+    cache = _cache(roots)
+    (cache / "universe_KOSPI200_20261008.json").write_text(json.dumps(
+        [["000001", "에이"], ["000002", "비"]]), encoding="utf-8")
+    (cache / "ohlcv").mkdir()
+    # 파일명(요청일)은 둘 다 오늘인데 한 종목은 봉이 3주 전에 멈췄다.
+    (cache / "ohlcv" / "000001_20261008.json").write_text(json.dumps(
+        {"date": ["20261007"], "close": [1.0]}), encoding="utf-8")
+    (cache / "ohlcv" / "000002_20261008.json").write_text(json.dumps(
+        {"date": ["20260917"], "close": [1.0]}), encoding="utf-8")
+    cur = op.probe(**_fake_probe_kw(roots))
+    row = next(c for c in cur["checks"] if c["name"] == "종목 일봉 커버리지(KOSPI200)")
+    assert row["ok"] is False and "1/2종목(50%)" in row["detail"]
+    assert "000002(20260917)" in row["detail"]
+
+
+def test_a_short_file_shadowing_a_long_history_fails_even_with_a_fresh_end(tmp_path):
+    """2026-09-09~: 3개월 원/달러 파일이 502일 이력을 가렸다 — 끝은 늘 최신이었다."""
+    roots = _roots(tmp_path)
+    fx = _cache(roots) / "fx"
+    fx.mkdir()
+    long_days = [f"2025{1 + i // 28:02d}{1 + i % 28:02d}" for i in range(300)]
+    (fx / "usdkrw_20260901.json").write_text(json.dumps(
+        {"series": {"date": long_days, "close": [1300.0] * 300}}), encoding="utf-8")
+    (fx / "usdkrw_20261007.json").write_text(json.dumps(
+        {"series": {"date": ["20261006", "20261007"], "close": [1380.0, 1381.0]}}),
+        encoding="utf-8")
+    item = _item("원/달러 이력")
+    shadow = op.shadow_of(item, roots)
+    assert shadow == {"latest": "usdkrw_20261007.json", "latest_rows": 2,
+                      "longest": "usdkrw_20260901.json", "longest_rows": 300}
+    got = op.apply_shadow(op.judge_freshness(item, op.last_of(item, roots), NOW), shadow)
+    assert got["ok"] is False and "이력 가려짐" in got["detail"] and "300행" in got["detail"]
+
+
+def test_a_growing_history_is_not_reported_as_shadowed(tmp_path):
+    roots = _roots(tmp_path)
+    d = _cache(roots) / "indices"
+    d.mkdir()
+    days = [f"2025{1 + i // 28:02d}{1 + i % 28:02d}" for i in range(50)]
+    for n, name in ((49, "20261006"), (50, "20261007")):
+        (d / f"market_index_KOSPI_{name}.json").write_text(json.dumps(
+            {"series": {"date": days[:n], "close": [1.0] * n}}), encoding="utf-8")
+    assert op.shadow_of(op.FRESHNESS[0], roots) is None
+    check = {"name": "x", "ok": True, "detail": "d"}
+    assert op.apply_shadow(check, None) is check
+
+
+def test_a_broken_contract_table_would_be_a_failing_row_not_a_missing_one():
+    item = {"name": "신선도 계약표", "kind": "broken", "root": "shareable", "max_lag": 0,
+            "detail": "series_cache 로드 실패 — SyntaxError"}
+    got = op.judge_freshness(item, None, NOW)
+    assert got["ok"] is False and "로드 실패" in got["detail"]
+
+
+def test_a_stale_backup_is_reported_by_the_probe_not_by_refusing_to_start(monkeypatch):
+    """백업 신선도는 기동 조건에서 내려왔다 — 그래서 감시가 말해야 한다."""
+    import private_write_readiness as readiness
+
+    monkeypatch.setattr(readiness, "backup_freshness_status", lambda: {
+        "ok": False, "age_hours": 51.2, "detail": "검증된 백업이 24시간보다 오래됐습니다."})
+    out = op.backup_checks()
+    assert out[0]["ok"] is False and "51.2시간" in out[0]["detail"]
+
+    monkeypatch.setattr(readiness, "backup_freshness_status", lambda: {
+        "ok": True, "age_hours": 1.6, "detail": "검증된 백업이 24시간 안에 있습니다."})
+    assert op.backup_checks()[0]["ok"] is True
+
+
+def test_the_backup_check_never_raises(monkeypatch):
+    import private_write_readiness as readiness
+
+    def boom():
+        raise OSError("backup root unreadable")
+
+    monkeypatch.setattr(readiness, "backup_freshness_status", boom)
+    out = op.backup_checks()
+    assert out[0]["ok"] is False and "OSError" in out[0]["detail"]

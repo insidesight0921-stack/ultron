@@ -34,8 +34,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, timedelta
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -47,6 +46,10 @@ KEEP_ALIVE = "30m"
 
 # 캐시 TTL (초). 60분이면 사람이 같은 질문 두 번 해도 같은 값 — OK.
 CACHE_TTL_SEC = 60 * 60
+# 최신 1건을 고르기 위한 조회 창(달력 일수). 월간은 발표 지연을 넉넉히 덮는다.
+ECOS_DAILY_LOOKBACK_DAYS = 10
+ECOS_MONTHLY_LOOKBACK_DAYS = 210
+FRED_LATEST_LIMIT = 5   # 휴장일 결측(".")을 건너뛸 여유
 
 log = logging.getLogger("finance_bot")
 
@@ -122,11 +125,14 @@ def _fetch_ecos_raw(stat_code: str, item_code: str, cycle: str) -> dict:
     if not key:
         raise RuntimeError("ECOS_API_KEY 미설정 (.env에 추가 필요)")
     today = datetime.now()
+    # 조회 창은 **달력 차이**로 잡는다. 예전에는 일간이 "이번 달 1일~오늘", 월간이
+    # `month=max(1, month-6)`이라 월초(첫 고시 전)에는 환율이, 1월에는 기준금리·CPI가
+    # 통째로 비었다 — 1월의 6개월 전이 1월로 눌렸다.
     if cycle == "D":
-        start = (today.replace(day=1)).strftime("%Y%m%d")
+        start = (today - timedelta(days=ECOS_DAILY_LOOKBACK_DAYS)).strftime("%Y%m%d")
         end = today.strftime("%Y%m%d")
     elif cycle == "M":
-        start = (today.replace(month=max(1, today.month - 6), day=1)).strftime("%Y%m")
+        start = (today - timedelta(days=ECOS_MONTHLY_LOOKBACK_DAYS)).strftime("%Y%m")
         end = today.strftime("%Y%m")
     else:
         start = "2020"
@@ -150,7 +156,7 @@ def _fetch_ecos_raw(stat_code: str, item_code: str, cycle: str) -> dict:
     return _http_get_json(url)
 
 
-def _fetch_fred_raw(series_id: str, limit: int = 1) -> dict:
+def _fetch_fred_raw(series_id: str, limit: int = FRED_LATEST_LIMIT) -> dict:
     """FRED API 호출 — 최신 N건. FRED_API_KEY 없으면 RuntimeError."""
     key = os.getenv("FRED_API_KEY", "").strip()
     if not key:
@@ -189,10 +195,13 @@ def _parse_fred_latest(payload: dict) -> tuple[float, str]:
     obs = payload.get("observations") or []
     if not obs:
         raise ValueError("FRED: 데이터 없음")
-    row = obs[0]
-    raw_val = row.get("value", "")
-    if raw_val in ("", ".", "NA"):
+    # 최신순으로 온다. 미국 휴장일은 값이 "."이라, 맨 위 한 건만 보면 다음 관측까지
+    # 미확보가 된다 — 결측을 건너뛰고 첫 유효값을 쓴다.
+    row = next((o for o in obs if o.get("value", "") not in ("", ".", "NA")), None)
+    if row is None:
+        raw_val = obs[0].get("value", "")
         raise ValueError(f"FRED: 결측치 ('{raw_val}')")
+    raw_val = row.get("value", "")
     try:
         val = float(raw_val)
     except ValueError:
@@ -229,7 +238,7 @@ def fetch_indicator(name: str) -> dict | None:
             payload = _fetch_ecos_raw(ind.series, ind.item or "", ind.cycle)
             val, asof = _parse_ecos_latest(payload)
         elif ind.source == "fred":
-            payload = _fetch_fred_raw(ind.series, limit=1)
+            payload = _fetch_fred_raw(ind.series)
             val, asof = _parse_fred_latest(payload)
         else:
             return {"key": ind.key, "label": ind.label, "error": f"미지원 source: {ind.source}"}

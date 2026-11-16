@@ -245,7 +245,6 @@ def format_proxy(agr: dict, *, level_corr: Optional[float],
 
 def _cli() -> int:
     import argparse
-    import json
     import sys
     from pathlib import Path
 
@@ -280,17 +279,17 @@ def _cli() -> int:
 
     # **받은 원자료를 남긴다.** 임계값을 바꾸려면 분포가 있어야 하는데, 매번
     # 네트워크로 다시 받아야 하면 막힌 곳에서는 아무도 검증할 수 없다.
+    #
+    # **덮어쓰지 않는다(2026-11-12).** 예전에는 받은 N일을 `vix_{마지막날}.json`에
+    # 그대로 썼다 — 같은 날 `collect_history`가 만든 더 긴 이력이 있으면 그 파일을
+    # N일로 줄였다(2026-09-01 VKOSPI 407일→20일과 같은 사고). 병합 쓰기 한 곳을 쓴다.
     try:
-        import price_sanity as ps
+        import series_cache as sc
 
-        out_dir = ps._cache_root() / "vix"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / f"vix_{dates[-1]}.json").write_text(
-            json.dumps({"index": "VIX", "source": "FRED VIXCLS",
-                        "as_of": dates[-1],
-                        "series": {"date": dates, "close": closes}},
-                       ensure_ascii=False), encoding="utf-8")
-        print(f"  (원자료 {len(closes)}일 캐시에 저장: cache/vix/vix_{dates[-1]}.json)")
+        wrote = sc.merge_write("vix", dates, closes,
+                               meta={"index": "VIX", "source": "FRED VIXCLS"})
+        print(f"  (원자료 {len(closes)}일 → 캐시 {wrote['rows']}일"
+              f"[{wrote['status']}]: {Path(wrote['path'] or '').name})")
     except OSError as exc:
         print(f"  (캐시 저장 실패 — 측정은 계속합니다: {exc})")
 
@@ -299,14 +298,13 @@ def _cli() -> int:
     print(format_report(closes, dates=dates, calm=calm, stress=stress))
 
     # ── 대용 검증: 로컬 VKOSPI 캐시와 대조 ──
-    import price_sanity as ps
+    import series_cache as sc
 
-    files = sorted((ps._cache_root() / "indices").glob("market_index_VKOSPI_*.json"))
-    if not files:
+    vk_payload = sc.load_latest("index_vkospi")
+    if not vk_payload:
         print()
         print("(VKOSPI 캐시가 없어 대용 여부는 건너뜁니다)")
         return 0
-    vk_payload = json.loads(files[-1].read_text(encoding="utf-8"))
     vk = {str(d): float(c) for d, c in zip(vk_payload["series"]["date"],
                                            vk_payload["series"]["close"])}
     vix = dict(zip(dates, closes))

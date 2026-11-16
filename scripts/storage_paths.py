@@ -112,21 +112,47 @@ class StoragePaths:
         return self.shareable_cache_dir / name
 
 
+class StorageLayoutError(ValueError):
+    """레이아웃 설정이 **있는데 읽을 수 없다.** 조용히 다른 레이아웃을 고르지 않는다."""
+
+
 def _layout_from_file(project: Path) -> str:
+    """`data/storage-layout.json`이 고른 레이아웃.
+
+    **파일이 없으면 legacy**(새로 받은 저장소가 그대로 돌아야 한다). 그러나 파일이
+    **있는데** 깨졌거나 모르는 값이면 오류다. 예전에는 그 경우에도 조용히 legacy를
+    골랐다 — 전환이 끝난 운영 환경에서 설정 파일 하나가 손상되면 모든 프로세스가
+    경고 없이 data 최상위의 옛 paper·schedule DB(롤백용으로 남겨 둔 전환 전 원본)를
+    가리키고, 없으면 빈 DB를 새로 만들어 시드까지 넣었다.
+    """
     config = project / "data" / LAYOUT_FILE_NAME
     try:
-        payload = json.loads(config.read_text(encoding="utf-8"))
-        value = str(payload.get("layout", "")).strip()
-        return value if value in VALID_LAYOUTS else LEGACY_LAYOUT
-    except (OSError, ValueError, TypeError):
+        text = config.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return LEGACY_LAYOUT
+    except OSError as exc:
+        raise StorageLayoutError(f"{config} 을(를) 읽지 못했습니다: {exc}") from exc
+    try:
+        payload = json.loads(text)
+        value = str(payload.get("layout", "")).strip()
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise StorageLayoutError(f"{config} 형식이 올바르지 않습니다: {exc}") from exc
+    if value not in VALID_LAYOUTS:
+        raise StorageLayoutError(
+            f"{config} 의 layout 값 {value!r} 을(를) 알 수 없습니다 "
+            f"(가능: {', '.join(sorted(VALID_LAYOUTS))})")
+    return value
 
 
 def active_layout(project: Path, *, environ: dict[str, str] | None = None) -> str:
     environ = os.environ if environ is None else environ
     override = str(environ.get(LAYOUT_ENV, "")).strip()
     if override:
-        return override if override in VALID_LAYOUTS else LEGACY_LAYOUT
+        if override not in VALID_LAYOUTS:
+            raise StorageLayoutError(
+                f"{LAYOUT_ENV}={override!r} 을(를) 알 수 없습니다 "
+                f"(가능: {', '.join(sorted(VALID_LAYOUTS))})")
+        return override
     return _layout_from_file(project)
 
 

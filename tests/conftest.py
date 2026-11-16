@@ -88,6 +88,35 @@ def private_write_permit_factory(private_write_readiness_evidence_factory):
 # 어떤 테스트가 범인인지는 못 짚지만, **조용히 넘어가지는 않는다.**
 # 임시 경로(tmp_path)를 쓰는 정상적인 테스트는 여기에 걸리지 않는다.
 
+_TELEGRAM_STATE_FILES = (
+    "MODE_LOG_FILE", "REBALANCE_FLAG_FILE", "REBALANCE_PENDING_FILE",
+    "APPROVAL_PENDING_FILE", "KIUM_FLAG_FILE", "IPO_FLAG_FILE",
+    "_INTRADAY_PEAKS_PATH", "_SIGNAL_DEDUP_PATH",
+    "EQUITY_DRIFT_STATE_FILE", "EMERGENCY_STATE_FILE",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_telegram_state_files(tmp_path, monkeypatch):
+    """`telegram_bot`이 import돼 있으면 운영 상태 파일 경로를 임시 경로로 돌린다.
+
+    **2026-11-12.** `test_watchlist_bot`이 `handle_text`를 부르면서 `MODE_LOG_FILE`을
+    그대로 둬, 실행할 때마다 운영 `mode_decisions.jsonl`에 6줄씩 쌓였다. 발견 시점에
+    144행 **전부**가 테스트 행(user=99)이었고 `/mode` 리포트는 그 가짜 행만 보여줬다.
+
+    테스트마다 패치를 요구하면 다음 테스트가 또 잊는다. 여기서 한 번에 막는다.
+    """
+    module = sys.modules.get("telegram_bot")
+    if module is not None:
+        # 봇이 운영 상태를 적는 파일 전부. 새 상태 파일을 만들면 여기에 더한다 —
+        # `test_every_telegram_state_file_is_isolated`가 빠진 것을 잡는다.
+        for name in _TELEGRAM_STATE_FILES:
+            if hasattr(module, name):
+                monkeypatch.setattr(
+                    module, name, tmp_path / "telegram_state" / Path(getattr(module, name)).name)
+    yield
+
+
 _GUARDED_DIRS = [
     ROOT / "data" / "private" / "state",
     ROOT.parent / "obsidian-vault",

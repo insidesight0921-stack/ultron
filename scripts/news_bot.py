@@ -18,10 +18,8 @@ from __future__ import annotations
 import json
 import logging
 import re
-import time
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Optional
 from urllib.request import Request, urlopen
 
@@ -250,6 +248,18 @@ def save_seen(links: list[str]) -> None:
         log.debug(f"news_seen 저장 실패: {e}")
 
 
+def record_seen(links: list[str]) -> None:
+    """**지금 디스크에 있는 목록에 더해서** 기록한다(나중에 확정하는 쪽이 쓴다).
+
+    2026-11-12: 예약 발송은 "본 기사" 기록을 **전송이 성공한 뒤로** 미룬다
+    (`run(..., seen_sink=...)`). 미루는 사이 다른 실행(사용자가 직접 부른 뉴스)이
+    목록을 갱신했을 수 있으므로, 받아 둔 목록으로 덮지 않고 합친다.
+    """
+    current = load_seen()
+    known = set(current)
+    save_seen(current + [x for x in links if x not in known])
+
+
 def filter_unseen(articles: list[Article], seen: list[str]) -> tuple[list[Article], list[str]]:
     seen_set = set(seen)
     fresh = []
@@ -298,8 +308,14 @@ def format_digest(articles: list[Article], title: str = "IT/AI 뉴스 다이제�
 def run(sources: Optional[list[Source]] = None,
         per_source: int = DEFAULT_PER_SOURCE,
         summarize: bool = True,
-        use_dedup: bool = True) -> tuple[str, list[Article]]:
-    """(메시지, 기사리스트) 반환. 텔레그램/라우터 entrypoint."""
+        use_dedup: bool = True,
+        seen_sink=None) -> tuple[str, list[Article]]:
+    """(메시지, 기사리스트) 반환. 텔레그램/라우터 entrypoint.
+
+    `seen_sink`를 주면 "본 기사"를 여기서 저장하지 않고 그 콜러블에 넘긴다 —
+    호출자가 **전송에 성공한 뒤** `record_seen`으로 확정한다. 저장부터 하면
+    전송이 거절된 기사도 본 것으로 남아 다시 오지 않는다(2026-11-12).
+    """
     articles = collect(sources, per_source)
     if use_dedup:
         seen = load_seen()
@@ -312,7 +328,7 @@ def run(sources: Optional[list[Source]] = None,
     if summarize:
         _summarize_via_llm(articles)
     if use_dedup and updated is not None:
-        save_seen(updated)
+        (seen_sink or save_seen)(updated)
     return format_digest(articles), articles
 
 
@@ -363,7 +379,8 @@ def keyword_source(query: str) -> Source:
 def run_keyword(query: str = "하나은행",
                 limit: int = KEYWORD_DEFAULT_LIMIT,
                 summarize: bool = False,
-                use_dedup: bool = True) -> tuple[str, list[Article]]:
+                use_dedup: bool = True,
+                seen_sink=None) -> tuple[str, list[Article]]:
     """키워드 기사 최신 limit건 → (메시지, 기사리스트). 이미 보낸 기사는 제외."""
     articles = _fetch_rss_raw(keyword_source(query), KEYWORD_FETCH_POOL)
     seen = load_seen() if use_dedup else []
@@ -380,7 +397,7 @@ def run_keyword(query: str = "하나은행",
         _summarize_via_llm(articles, topic=f"'{query}' 관련")
     if use_dedup:
         # 보낸 기사 + 같은 사건 중복 기사까지 기록 (내일 같은 사건 재발송 방지)
-        save_seen(list(seen) + [a.link for a in articles + skipped])
+        (seen_sink or save_seen)(list(seen) + [a.link for a in articles + skipped])
     return format_digest(articles, title=f"{query} 뉴스 {len(articles)}건"), articles
 
 

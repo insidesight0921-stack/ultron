@@ -48,27 +48,25 @@ def _write_series(subdir: str, name: str, dates: list[str],
     2026-09-01 사고: 일간 수집기가 1년치를 20일 창으로 덮었다. 소급 수집도
     같은 실수를 하면 안 된다 — 짧은 창은 갱신용이지 이력의 대체물이 아니다.
     """
-    root = _cache_root() / subdir
-    root.mkdir(parents=True, exist_ok=True)
-    merged: dict[str, float] = {}
-    existing = sorted(root.glob(f"{name}_*.json"))
-    if existing:
-        try:
-            prior = json.loads(existing[-1].read_text(encoding="utf-8"))
-            series = prior.get("series") or {}
-            for d, c in zip(series.get("date") or [], series.get("close") or []):
-                merged[str(d)] = float(c)
-        except (OSError, ValueError, TypeError):
-            log.warning("기존 %s 캐시를 읽지 못해 병합 없이 씁니다", name)
-    for d, c in zip(dates, closes):
-        merged[str(d)] = float(c)
-    days = sorted(merged)
-    target = root / f"{name}_{days[-1]}.json"
-    target.write_text(json.dumps(
-        {"index": name, "source": source, "as_of": days[-1],
-         "series": {"date": days, "close": [merged[d] for d in days]}},
-        ensure_ascii=False), encoding="utf-8")
-    return target
+    # 2026-11-12: 병합·원자적 쓰기·"줄어드는 쓰기 거부"는 `series_cache.merge_write`
+    # 한 곳에 둔다. 같은 병합을 여기·수집기·calibrate 세 곳이 따로 갖고 있었고,
+    # vix_calibrate·fx_calibrate·대리 지표의 환율 갱신은 그 병합 없이 덮어썼다.
+    import series_cache as sc
+
+    dataset = _SERIES_DATASETS.get((subdir, name))
+    if dataset is None:
+        raise ValueError(f"계약표에 없는 시계열: {subdir}/{name}")
+    got = sc.merge_write(dataset, dates, closes, root=_cache_root(),
+                         meta={"index": name, "source": source})
+    if got["status"] != "written":
+        raise RuntimeError(
+            f"{name} 캐시를 쓰지 않았습니다({got['status']}) — 기존 {got['rows_before']}행 유지")
+    return Path(got["path"])
+
+
+# (캐시 하위 폴더, 파일 접두) → series_cache 계약 이름
+_SERIES_DATASETS = {("vix", "vix"): "vix", ("fx", "usdkrw"): "fx",
+                    ("flow", "foreign_net"): "flow"}
 
 
 # ─── 항목별 소급 ─────────────────────────────────────

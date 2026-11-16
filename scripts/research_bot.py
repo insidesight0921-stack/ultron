@@ -18,7 +18,6 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Callable, Optional
 from urllib.parse import quote_plus
 from urllib.request import Request, urlopen
@@ -46,17 +45,38 @@ class WebResult:
 
 
 def rag_is_weak(chunks: list, threshold: float = RAG_WEAK_THRESHOLD) -> bool:
-    """검색 청크가 비었거나 최소 거리가 임계 초과면 '위키에 없음'."""
+    """검색 청크가 비었거나 최소 거리가 임계 초과면 '위키에 없음'.
+
+    거리 키는 LanceDB가 주는 `_distance`다(`ask.retrieve`가 `to_list()`를 그대로
+    돌려준다). 예전에는 `distance`를 읽어 값이 하나도 안 잡혔고, "거리 없음 → 약함"
+    규칙 때문에 **항상 True**였다 — 지식 질문이 전부 wiki 답을 버리고 웹으로 나갔다.
+
+    청크는 있는데 거리를 모르면 **약하다고 보지 않는다.** 판정할 수 없을 때 질문을
+    외부 검색으로 내보내고 그 결과를 wiki에 쌓는 쪽이 더 나쁜 실패다.
+    """
     if not chunks:
         return True
     dists = []
     for c in chunks:
-        d = c.get("distance") if isinstance(c, dict) else getattr(c, "distance", None)
+        d = _chunk_distance(c)
         if d is not None:
             dists.append(d)
     if not dists:
-        return True
+        return False
     return min(dists) > threshold
+
+
+def _chunk_distance(chunk) -> Optional[float]:
+    """청크 한 개의 거리. `_distance`(LanceDB) 우선, 옛 이름 `distance`도 받는다."""
+    for key in ("_distance", "distance"):
+        value = chunk.get(key) if isinstance(chunk, dict) else getattr(chunk, key, None)
+        if value is None:
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 # ─── 자기참조/개인 질문 판정 (웹 폴백 가드, v1.1) ─────

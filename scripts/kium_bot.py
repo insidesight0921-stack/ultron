@@ -35,6 +35,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd  # v3.17: 변동성·MA 계산용
+import series_cache as sc
 from data_api_client import DataAPIError, ShareableDataClient, data_api_enabled
 from market_data_collector import (
     collect_market_index,
@@ -42,6 +43,7 @@ from market_data_collector import (
     fetch_universe_data,
     write_universe_cache,
 )
+from slot_budget import UNKNOWN_EQUITY_WEIGHT
 from storage_paths import PATHS
 
 log = logging.getLogger("kium_bot")
@@ -163,10 +165,23 @@ def fetch_universe(market: str = "KOSPI200", force_refresh: bool = False) -> lis
 # ─── OHLCV ──────────────────────────────────────────
 
 
+def _close_frame(payload: dict):
+    """OHLCV payload → 종가 DataFrame. **마지막 봉 날짜를 `attrs["last_obs"]`에 싣는다.**
+
+    예전에는 종가 배열만 꺼내고 날짜를 버렸다. 모멘텀은 봉 위치(iloc[-22],
+    iloc[-253])로 계산하므로, 3주 전에 멈춘 시계열도 그럴듯한 점수와 「현재가」를
+    냈다 — 다른 구간의 수익률이고 3주 전 가격인데 표시가 없었다(2026-11-12).
+    """
+    df = pd.DataFrame({"종가": payload["series"]["close"]})
+    last = sc.last_obs_of(payload, "ohlcv")
+    if last:
+        df.attrs["last_obs"] = last
+    return df
+
+
 def _fetch_ohlcv_raw(ticker: str, start: str, end: str):
     """호환 wrapper. 실제 수집·캐시 쓰기는 market_data_collector가 소유한다."""
-    payload = collect_ohlcv(ticker, start, end)
-    return pd.DataFrame({"종가": payload["series"]["close"]})
+    return _close_frame(collect_ohlcv(ticker, start, end))
 
 
 def _load_ohlcv(ticker: str, start: str, end: str):
@@ -175,7 +190,7 @@ def _load_ohlcv(ticker: str, start: str, end: str):
         try:
             payload = _DATA_API_CLIENT.latest_ohlcv(ticker)
             if payload is not None and payload["as_of"] == end:
-                return pd.DataFrame({"종가": payload["series"]["close"]})
+                return _close_frame(payload)
         except (DataAPIError, ValueError) as exc:
             log.debug(
                 "Shareable Data API OHLCV 실패 — collector 사용 (%s): %s", ticker, exc
@@ -186,18 +201,38 @@ def _load_ohlcv(ticker: str, start: str, end: str):
 # ─── KOSPI 지수 + VKOSPI fetch (v3.17) ──────────────
 
 
-def _recent_market_index_payload(payload: dict | None, *, max_age_days: int = 4):
+# 지수는 마지막 관측일이 달력 4일 안일 때만 "현재"로 쓴다(금요일 값은 화요일까지).
+# 기준은 계약표가 원본이고, KOSPI·VKOSPI 모두 이 봇에서는 같은 4일을 쓴다.
+INDEX_MAX_AGE_DAYS = sc.CONTRACTS["index_kospi"]["max_age_days"]
+
+
+def _recent_market_index_payload(payload: dict | None, *,
+                                 max_age_days: int = INDEX_MAX_AGE_DAYS):
+    """지수 payload → 종가 Series. **마지막 관측일이 낡았으면 None.**
+
+    판정은 `as_of`(요청일)가 아니라 날짜 배열의 마지막 값으로 한다. 돌려주는
+    Series의 `attrs["last_obs"]`에 그 날짜를 싣는다 — 화면이 기준일을 말하게.
+    """
     if not payload:
         return None
     try:
         dates = payload["series"]["date"]
         closes = payload["series"]["close"]
-        latest = datetime.strptime(dates[-1], "%Y%m%d")
-        age = (datetime.now().date() - latest.date()).days
-        if age < 0 or age > max_age_days or len(dates) != len(closes):
+        age = sc.age_days(dates[-1])
+        if (age is None or age < 0 or age > max_age_days
+                or len(dates) != len(closes)):
             return None
-        return pd.Series(closes)
+        out = pd.Series(closes)
+        out.attrs["last_obs"] = sc.norm_day(dates[-1])
+        return out
     except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _index_last_obs(payload) -> str | None:
+    try:
+        return sc.last_obs_of(payload)
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -218,10 +253,18 @@ def fetch_kospi_close(days: int = 280):
             log.debug("KOSPI Data API 실패 — collector 갱신: %s", exc)
     try:
         payload = _collect_market_index("KOSPI", days=int(days))
-        return pd.Series(payload["series"]["close"])
     except Exception as e:
         log.warning(f"KOSPI fetch 실패: {e}")
         return None
+    # **폴백 경로도 같은 4일 규칙을 지난다(2026-11-12).** 수집기는 "병합된 캐시"를
+    # 돌려주므로, 상류가 멈추면 방금 받아 왔어도 끝이 몇 주 전이다. 예전에는
+    # 신선도 검사가 API 경로에만 있어서 그 낡은 시계열이 그대로 200일선·패닉
+    # 판정에 들어갔다(2026-09-17~10-08). 낡았으면 None — 아래 판정이 「판정 불가」가 된다.
+    fresh = _recent_market_index_payload(payload)
+    if fresh is None:
+        log.warning("KOSPI 지수를 새로 받았는데도 낡았다(마지막 %s, 허용 %d일) — "
+                    "판정 불가로 둔다", _index_last_obs(payload), INDEX_MAX_AGE_DAYS)
+    return fresh
 
 
 def fetch_vkospi_latest():
@@ -237,10 +280,16 @@ def fetch_vkospi_latest():
             log.debug("VKOSPI Data API 실패 — collector 갱신: %s", exc)
     try:
         payload = _collect_market_index("VKOSPI", days=20)
-        return float(payload["series"]["close"][-1])
     except Exception as e:
         log.warning(f"VKOSPI fetch 실패: {e}")
         return None
+    # 폴백도 같은 규칙 — 급등 뒤 수집이 멈추면 캐시는 조용한 옛 값을 돌려준다.
+    fresh = _recent_market_index_payload(payload)
+    if fresh is None or len(fresh) == 0:
+        log.warning("VKOSPI를 새로 받았는데도 낡았거나 비었다(마지막 %s) — 쓰지 않는다",
+                    _index_last_obs(payload))
+        return None
+    return float(fresh.iloc[-1])
 
 
 # ─── 모멘텀 스코어 ──────────────────────────────────
@@ -287,6 +336,137 @@ def compute_momentum_score(
 # ─── universe 스캔 ──────────────────────────────────
 
 
+# 마지막 `scan_universe` 호출의 커버리지(몇 종목 중 몇 종목이 점수를 받았나).
+# `scan_universe`의 반환형(list)을 바꾸지 않으려고 모듈에 둔다 — 같은 프로세스에서
+# 스캔이 겹치면 마지막 것이 남는다. 정확한 짝이 필요하면 `scan_with_coverage`를 쓴다.
+LAST_SCAN_COVERAGE: dict = {}
+
+
+def scan_with_coverage(
+    market: str = "KOSPI200",
+    top_n: int = 10,
+    lookback_days: int = 252,
+    skip_days: int = 21,
+    universe: list[tuple[str, str]] | None = None,
+    log_path=None,
+) -> tuple[list[dict], dict]:
+    """universe 전체 모멘텀 스캔 → (Top N, 커버리지).
+
+    커버리지: {universe, scored, fetch_failed, short, stale, undated,
+               as_of_min, as_of_max, skipped: [(ticker, 이유), ...]}
+
+    **빠진 종목을 센다(2026-11-12).** 예전에는 시세 조회 실패·이력 부족이 DEBUG
+    한 줄로 사라져, 200종목 중 120종목만으로 낸 순위도 같은 얼굴로 나갔다.
+    마지막 봉이 계약(`series_cache` ohlcv)보다 낡은 종목은 점수를 내지 않는다.
+    """
+    if universe is None:
+        universe = fetch_universe(market=market)
+
+    today = datetime.now()
+    # 영업일 252개를 안전하게 확보하려면 캘린더일 ~400일 fetch
+    start_date = (today - timedelta(days=int(lookback_days * 1.6) + 30)).strftime("%Y%m%d")
+    end_date = today.strftime("%Y%m%d")
+
+    results: list[dict] = []
+    skipped: list[tuple[str, str]] = []
+    counts = {"fetch_failed": 0, "short": 0, "stale": 0, "undated": 0}
+    seen_days: list[str] = []
+    for ticker, name in universe:
+        try:
+            df = _load_ohlcv(ticker, start_date, end_date)
+        except Exception as e:
+            log.debug(f"{ticker} ohlcv 호출 실패: {e}")
+            counts["fetch_failed"] += 1
+            skipped.append((ticker, "시세 조회 실패"))
+            continue
+        if df is None or len(df) < lookback_days + 1:
+            counts["short"] += 1
+            skipped.append((ticker, "이력 부족"))
+            continue
+
+        # collector/호환 테스트의 한국어·영어 종가 컬럼을 모두 허용.
+        close = None
+        for col in ("종가", "Close", "close"):
+            if hasattr(df, "columns") and col in df.columns:
+                close = df[col]
+                break
+        if close is None:
+            counts["short"] += 1
+            skipped.append((ticker, "종가 컬럼 없음"))
+            continue
+
+        # 마지막 봉이 낡았으면 점수를 내지 않는다. 날짜를 모르는 자료(옛 캐시·주입)는
+        # 판정할 수 없으므로 통과시키되 따로 센다.
+        last_obs = (getattr(df, "attrs", None) or {}).get("last_obs")
+        current, why = sc.bar_freshness(last_obs)
+        if current is False:
+            counts["stale"] += 1
+            skipped.append((ticker, f"시세 낡음({why})"))
+            continue
+        if current is None:
+            counts["undated"] += 1
+        else:
+            seen_days.append(last_obs)
+
+        score = compute_momentum_score(close, lookback_days, skip_days)
+        if score is None:
+            counts["short"] += 1
+            skipped.append((ticker, "점수 계산 불가"))
+            continue
+
+        try:
+            current_price = float(close.iloc[-1])
+            ret_1m = (
+                float(close.iloc[-1]) / float(close.iloc[-skip_days - 1]) - 1.0
+                if len(close) > skip_days else None
+            )
+            ret_12m = (
+                float(close.iloc[-1]) / float(close.iloc[-lookback_days - 1]) - 1.0
+                if len(close) > lookback_days else None
+            )
+        except Exception:
+            counts["short"] += 1
+            skipped.append((ticker, "수익률 계산 불가"))
+            continue
+
+        results.append({
+            "ticker": ticker,
+            "name": name,
+            "score": score,
+            "current_price": current_price,
+            "return_1m": ret_1m,
+            "return_12m": ret_12m,
+            "as_of": last_obs,
+        })
+
+    coverage = {
+        "universe": len(universe), "scored": len(results), **counts,
+        "as_of_min": min(seen_days) if seen_days else None,
+        "as_of_max": max(seen_days) if seen_days else None,
+        "skipped": skipped,
+    }
+    if skipped:
+        log.warning("키움 스캔 %d종목 중 %d종목 제외(시세 실패 %d · 이력 부족 %d · 낡음 %d)",
+                    len(universe), len(skipped), counts["fetch_failed"],
+                    counts["short"], counts["stale"])
+
+    results.sort(key=lambda r: r["score"], reverse=True)
+    # **자르기 전에 남긴다(2026-09-02).** Top N만 기록하면 「고른 것이 값을
+    # 더했나」를 영영 못 묻는다 — 바로 아래 순위를 대조군으로 함께 남긴다.
+    # 기록 실패는 스캔을 멈추지 않는다.
+    if log_path is not None:
+        try:
+            import bot_signal_log as _bsl
+            _bsl.log_ranked("kium", results,
+                            at=datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+                            top_n=int(top_n), path=log_path,
+                            extra_of=lambda r: {"return_12m": r.get("return_12m"),
+                                                "return_1m": r.get("return_1m")})
+        except Exception as e:                                  # noqa: BLE001
+            log.warning(f"봇 신호 기록 실패(무시): {e}")
+    return results[: int(top_n)], coverage
+
+
 def scan_universe(
     market: str = "KOSPI200",
     top_n: int = 10,
@@ -304,76 +484,41 @@ def scan_universe(
       universe: 직접 universe 주입 (테스트용)
 
     각 dict 필드:
-      ticker, name, score, current_price, return_1m, return_12m
+      ticker, name, score, current_price, return_1m, return_12m, as_of(마지막 봉)
+
+    커버리지는 `LAST_SCAN_COVERAGE`에 남는다(계산은 `scan_with_coverage`).
     """
-    if universe is None:
-        universe = fetch_universe(market=market)
+    results, coverage = scan_with_coverage(
+        market=market, top_n=top_n, lookback_days=lookback_days,
+        skip_days=skip_days, universe=universe, log_path=log_path)
+    LAST_SCAN_COVERAGE.clear()
+    LAST_SCAN_COVERAGE.update(coverage)
+    return results
 
-    today = datetime.now()
-    # 영업일 252개를 안전하게 확보하려면 캘린더일 ~400일 fetch
-    start_date = (today - timedelta(days=int(lookback_days * 1.6) + 30)).strftime("%Y%m%d")
-    end_date = today.strftime("%Y%m%d")
 
-    results: list[dict] = []
-    for ticker, name in universe:
-        try:
-            df = _load_ohlcv(ticker, start_date, end_date)
-        except Exception as e:
-            log.debug(f"{ticker} ohlcv 호출 실패: {e}")
-            continue
-        if df is None or len(df) < lookback_days + 1:
-            continue
+def format_coverage(coverage: dict | None) -> str:
+    """커버리지 한 줄(순수). 정보가 없으면 빈 문자열."""
+    if not coverage or not coverage.get("universe"):
+        return ""
+    total, scored = coverage["universe"], coverage.get("scored", 0)
+    parts = [f"스캔 {total}종목 중 {scored}종목 산출"]
+    excluded = [(label, coverage.get(key, 0)) for label, key in
+                (("시세 실패", "fetch_failed"), ("이력 부족", "short"), ("시세 낡음", "stale"))]
+    excluded = [f"{label} {n}" for label, n in excluded if n]
+    if excluded:
+        parts.append("제외 " + " · ".join(excluded))
+    lo, hi = coverage.get("as_of_min"), coverage.get("as_of_max")
+    if hi:
+        span = sc.fmt_day(hi) if lo == hi else f"{sc.fmt_day(lo)}~{sc.fmt_day(hi)}"
+        parts.append(f"시세 기준일 {span}")
+    if coverage.get("undated"):
+        parts.append(f"기준일 불명 {coverage['undated']}")
+    mark = "⚠️ " if total and scored / total < COVERAGE_MIN else "🧾 "
+    return mark + " · ".join(parts)
 
-        # collector/호환 테스트의 한국어·영어 종가 컬럼을 모두 허용.
-        close = None
-        for col in ("종가", "Close", "close"):
-            if hasattr(df, "columns") and col in df.columns:
-                close = df[col]
-                break
-        if close is None:
-            continue
 
-        score = compute_momentum_score(close, lookback_days, skip_days)
-        if score is None:
-            continue
-
-        try:
-            current = float(close.iloc[-1])
-            ret_1m = (
-                float(close.iloc[-1]) / float(close.iloc[-skip_days - 1]) - 1.0
-                if len(close) > skip_days else None
-            )
-            ret_12m = (
-                float(close.iloc[-1]) / float(close.iloc[-lookback_days - 1]) - 1.0
-                if len(close) > lookback_days else None
-            )
-        except Exception:
-            continue
-
-        results.append({
-            "ticker": ticker,
-            "name": name,
-            "score": score,
-            "current_price": current,
-            "return_1m": ret_1m,
-            "return_12m": ret_12m,
-        })
-
-    results.sort(key=lambda r: r["score"], reverse=True)
-    # **자르기 전에 남긴다(2026-09-02).** Top N만 기록하면 「고른 것이 값을
-    # 더했나」를 영영 못 묻는다 — 바로 아래 순위를 대조군으로 함께 남긴다.
-    # 기록 실패는 스캔을 멈추지 않는다.
-    if log_path is not None:
-        try:
-            import bot_signal_log as _bsl
-            _bsl.log_ranked("kium", results,
-                            at=datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-                            top_n=int(top_n), path=log_path,
-                            extra_of=lambda r: {"return_12m": r.get("return_12m"),
-                                                "return_1m": r.get("return_1m")})
-        except Exception as e:                                  # noqa: BLE001
-            log.warning(f"봇 신호 기록 실패(무시): {e}")
-    return results[: int(top_n)]
+# 점수를 받은 종목이 universe의 이 비율보다 적으면 순위를 「부분 유니버스」로 표시한다.
+COVERAGE_MIN = sc.CONTRACTS["ohlcv"]["min_coverage"]
 
 
 # ─── 출력 포맷 ──────────────────────────────────────
@@ -384,23 +529,32 @@ def format_scan_result(
     top_n: int | None = None,
     crash_signals: dict | None = None,
     weight: dict | None = None,
+    coverage: dict | None = None,
 ) -> str:
     """Top N 모멘텀 스캔 결과 → 사용자 친화 텍스트 (텔레그램·웹 UI 공통).
 
     v3.17: crash_signals/weight dict 옵션 — 헤더에 경고·비중 권고 섹션 추가.
+    coverage(선택): `scan_with_coverage`의 커버리지 — 몇 종목이 빠졌는지와 시세
+    기준일을 한 줄로 붙인다.
     """
+    coverage_line = format_coverage(coverage)
     if not results:
         return (
             "📊 키움봇 모멘텀 스캔\n"
             "(결과 없음 — universe가 비었거나 가격 데이터 부족)"
+            + (f"\n{coverage_line}" if coverage_line else "")
         )
     lines: list[str] = [
         f"📊 키움봇 모멘텀 스캔 (12-1 J&T) — Top {len(results)}",
-        f"⚠️ 생존편향 주의 — 현재 상장 종목 기준 (1~2%p 과대 추정 가능)",
+        "⚠️ 생존편향 주의 — 현재 상장 종목 기준 (1~2%p 과대 추정 가능)",
     ]
+    if coverage_line:
+        lines.append(coverage_line)
     if crash_signals:
         lines.append("")
         lines.append(crash_signals.get("recommendation", ""))
+        if crash_signals.get("kospi_as_of"):
+            lines.append(f"  (KOSPI 지수 기준일 {sc.fmt_day(crash_signals['kospi_as_of'])})")
         vol = crash_signals.get("vol_spike", {})
         panic = crash_signals.get("market_panic", {})
         rev = crash_signals.get("momentum_reversal", {})
@@ -558,19 +712,39 @@ def detect_crash_signals(
     panic = compute_market_panic(kospi_close)
     rev = compute_momentum_reversal(top_results)
     hits = sum(1 for s in (vol, panic, rev) if s.get("hit"))
+    # **계산하지 못한 신호를 '안 걸림'으로 세지 않는다.** 지수가 없으면 변동성·패닉
+    # 두 신호는 hit=False가 아니라 미판정이다. 예전에는 이 경우에도 "✅ 크래시 신호
+    # 없음 — 정상 운용"이 나갔다 — 지수 캐시가 멈춘 동안 급락이 와도 같은 문구였다.
+    undetermined = [
+        label for label, sig, key in (
+            ("변동성 급등", vol, "ratio"),
+            ("시장 패닉", panic, "return_window"),
+            ("모멘텀 역전", rev, "avg_return_1m"),
+        ) if sig.get(key) is None
+    ]
+    gap = (f" (판정 불가 {len(undetermined)}개: {', '.join(undetermined)})"
+           if undetermined else "")
     if hits >= threshold_count:
         rec = (
             f"⚠️ 보수적 운용 권고 — 3중 신호 중 {hits}개 hit. "
-            "비중 30%로 강제 축소 검토 (AQR D&M 2016 룰)."
+            f"비중 30%로 강제 축소 검토 (AQR D&M 2016 룰).{gap}"
         )
     elif hits == 1:
-        rec = "📊 1개 신호 hit — 모니터링 강화."
+        rec = f"📊 1개 신호 hit — 모니터링 강화.{gap}"
+    elif undetermined:
+        rec = ("❔ 크래시 신호 판정 불가 — "
+               f"{', '.join(undetermined)}을(를) 계산하지 못했습니다. "
+               "정상으로 읽지 마세요.")
     else:
         rec = "✅ 크래시 신호 없음 — 정상 운용."
     return {
         "vol_spike": vol, "market_panic": panic,
         "momentum_reversal": rev, "hits": hits,
         "threshold_count": threshold_count, "recommendation": rec,
+        "undetermined": undetermined,
+        "determined": not undetermined,
+        # 지수의 마지막 관측일(있으면) — 화면이 「언제 기준인가」를 말하게 한다.
+        "kospi_as_of": (getattr(kospi_close, "attrs", None) or {}).get("last_obs"),
     }
 
 
@@ -642,7 +816,9 @@ def compute_weight_recommendation(
     임계값의 유래와 한계는 모듈 상단 주석을 볼 것. 요약하면 **분포에서 잰
     값이고, 방어 규칙으로만 쓴다.**
     """
-    base_equity = 0.70  # 디폴트
+    # 200일선을 판정하지 못하면 **보수 기본값**(50%, 200일선 아래와 같은 값)이다.
+    # 예전 디폴트는 70% — 모르는 것이 "200일선 위"와 같은 값으로 나갔다.
+    base_equity = UNKNOWN_EQUITY_WEIGHT
     parts: list[str] = []
     kospi_above_ma = None
 
@@ -664,6 +840,10 @@ def compute_weight_recommendation(
             else:
                 base_equity = 0.50
                 parts.append(f"KOSPI < {ma_window}일선 → 균형(50%)")
+    if kospi_above_ma is None:
+        parts.append(
+            f"데이터 부족 — KOSPI {ma_window}일선 판정 불가 → "
+            f"보수 기본값({UNKNOWN_EQUITY_WEIGHT * 100:.0f}%)")
 
     vkospi_band = None
     if thresholds is not None:
@@ -695,6 +875,7 @@ def compute_weight_recommendation(
         "equity_weight": round(base_equity, 2),
         "bond_weight": round(1.0 - base_equity, 2),
         "kospi_above_ma": kospi_above_ma,
+        "determined": kospi_above_ma is not None,
         "vkospi_band": vkospi_band,
         "vkospi_value": float(vkospi) if vkospi is not None else None,
         "vkospi_high": hi_th,
@@ -739,7 +920,9 @@ def run(
         )
 
     try:
+        LAST_SCAN_COVERAGE.clear()
         results = scan_universe(market=market_val, top_n=top_n_val)
+        coverage = dict(LAST_SCAN_COVERAGE)
     except Exception as e:
         log.exception("kium_bot scan 실패")
         return (f"❌ 키움봇 스캔 실패: {e}", [])
@@ -762,7 +945,8 @@ def run(
 
     return (
         format_scan_result(results, top_n=top_n_val,
-                           crash_signals=crash_signals, weight=weight),
+                           crash_signals=crash_signals, weight=weight,
+                           coverage=coverage),
         [],
     )
 

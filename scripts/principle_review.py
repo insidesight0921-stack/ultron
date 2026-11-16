@@ -22,7 +22,7 @@ import logging
 from collections import Counter
 from datetime import date
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable
 
 log = logging.getLogger("principle_review")
 

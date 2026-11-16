@@ -121,8 +121,12 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
 def test_both_auto_buy_paths_resolve_execution_price():
+    # 2026-11-12: 키움·콴텍 승인 콜백의 실행 흐름이 `rebalance_exec.run_approval` 한 벌로 합쳐졌다.
+    flow = (SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8")
+    assert flow.count("_ep.resolve_batch(") == 1
     src = (SCRIPTS / "telegram_bot.py").read_text(encoding="utf-8")
-    assert src.count("resolve_batch") == 2
+    for body in _buy_callbacks(src):
+        assert "await _rx.run_approval(" in body
 
 
 def test_auto_buy_uses_the_realtime_price_helper():
@@ -131,8 +135,11 @@ def test_auto_buy_uses_the_realtime_price_helper():
 
 
 def test_deferred_items_go_to_the_pending_queue():
-    src = (SCRIPTS / "telegram_bot.py").read_text(encoding="utf-8")
-    assert src.count('r["verdict"] == "defer"') == 2
+    # 2026-11-12: 공용 흐름 한 곳(rebalance_exec)에서 대기 큐로 보낸다.
+    flow = (SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8")
+    start = flow.index('r["verdict"] == "defer"')
+    assert flow.count('r["verdict"] == "defer"') == 1
+    assert "_po.enqueue, queued" in flow[start:start + 400]
 
 
 # ─── 시세 소스 분리 (2026-08-28) ─────────────────────
@@ -156,13 +163,17 @@ def test_no_buy_path_uses_the_fallback_source():
     같은 콜백 안에서도 퇴출청산(매도)은 `_get_realtime_price`를 쓰므로,
     함수 전체가 아니라 **resolve_batch로 들어가는 조회 구간**만 본다.
     """
+    # 2026-11-12: 조회 구간은 공용 흐름(rebalance_exec)에 있고, 어느 시세 함수를 쓰는지는
+    # telegram_bot의 `_rebalance_deps`가 정한다 — 둘 다 본다.
+    flow = (SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8")
+    start = flow.index("_live = ")
+    block = flow[start:flow.index("resolve_batch", start)]
+    assert "deps.execution_price" in block
+    assert "realtime_price" not in block
     src = (SCRIPTS / "telegram_bot.py").read_text(encoding="utf-8")
-    for body in _buy_callbacks(src):
-        start = body.index("_live = ")
-        block = body[start:body.index("resolve_batch", start)]
-        assert "_get_execution_price" in block
-        assert "_get_realtime_price" not in block
-        assert "_get_pykrx_price" not in block
+    deps = src[src.index("def _rebalance_deps"):src.index("async def handle_kium_paper_callback")]
+    assert "execution_price=lambda ticker: _get_execution_price(ticker)" in deps
+    assert "_get_pykrx_price" not in deps
 
 
 def test_pending_drain_also_refuses_the_fallback():
@@ -177,7 +188,11 @@ def test_exit_paths_keep_the_fallback():
     """청산은 가격을 모르면 판정 자체를 못 한다 — 폴백을 남긴다."""
     src = (SCRIPTS / "telegram_bot.py").read_text(encoding="utf-8")
     monitor = src[src.index("async def intraday_monitor_job"):]
-    assert "_get_pykrx_price" in monitor
+    # 2026-11-12: 폴백은 남기되 루프 밖·시간 제한 래퍼를 거친다(pykrx에는 타임아웃이 없다).
+    assert "_pykrx_price_guarded" in monitor
+    guarded = src[src.index("async def _pykrx_price_guarded"):
+                  src.index("async def _confirm_price_off_loop")]
+    assert "_get_pykrx_price" in guarded and "timeout=" in guarded
 
 
 def test_exit_does_not_fabricate_a_break_even_price():
@@ -202,7 +217,7 @@ def _buy_callbacks(src):
 
 def test_quote_endpoint_prefers_realtime():
     src = (SCRIPTS / "paper_ui.py").read_text(encoding="utf-8")
-    start = src.index("async def api_quote")
+    start = src.index("def api_quote")
     fn = src[start:src.index("@app.", start)]
     assert "_naver_realtime_price" in fn
     assert fn.index("_naver_realtime_price") < fn.index("from pykrx import stock")
@@ -211,13 +226,14 @@ def test_quote_endpoint_prefers_realtime():
 def test_quote_endpoint_labels_which_source_it_used():
     """일봉 종가를 '현재가'라는 이름으로 돌려주면 사람이 구분할 수 없다."""
     src = (SCRIPTS / "paper_ui.py").read_text(encoding="utf-8")
-    start = src.index("async def api_quote")
+    start = src.index("def api_quote")
     fn = src[start:src.index("@app.", start)]
     assert '"source": "realtime"' in fn and '"source": "daily_close"' in fn
     assert '"stale": True' in fn and '"stale": False' in fn
 
 
 def test_quote_ui_warns_on_a_stale_price():
-    src = (SCRIPTS / "paper_ui.py").read_text(encoding="utf-8")
+    from _paper_ui_source import ui_source  # 화면은 paper_ui_static/으로 나왔다(2026-11-12)
+    src = ui_source()
     assert "quote-source" in src
     assert "장중에는 이 가격에 살 수 없습니다" in src

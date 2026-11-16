@@ -199,7 +199,11 @@ def test_execution_refuses_without_a_price():
 def test_the_direct_path_goes_through_the_write_lock():
     """Private write가 잠긴 상태에서 원본 DB에 직접 쓰면 안 된다."""
     body = _job_body()
-    assert "_direct_paper_write" in body
+    # 2026-11-12: 잠금 검사는 쓰기 통로(`_paper_write`) 한 곳으로 모였다 — 잡은 통로를
+    # 부르고, 통로가 `_direct_paper_write`를 거친다.
+    assert "await _paper_write(" in body
+    gateway = SRC[SRC.index("async def _paper_write("):SRC.index("async def _paper_buy(")]
+    assert "_direct_paper_write, direct_fn" in gateway
     assert "_pdb.record_buy(" not in body and "_pdb.record_sell(" not in body
 
 

@@ -12,6 +12,14 @@
     매수가 614,921원 · 그날 고가 575,000원 — **시장에서 불가능한 체결**이다.
     안전장치 이전 건은 제외, 이후 건은 표시만 한다(사용자 결정, 2026-10-26).
     판정은 수익·손실을 가리지 않는다 — +20% 두 건도 같이 빠졌다.
+  - `fabricated_exit` — **청산가가 시세가 아니라 평균단가**인 건(2026-11-12).
+    키움 주간 승인 콜백이 스캔 Top N에서 빠진 보유 종목(=교체 대상)을 팔 때, 스캔
+    결과에 그 종목 가격이 없어 `... or avg`로 **수수료 포함 평균 매입단가**를 청산가로
+    썼다. 그 매도는 전부 손익 0%(수수료만 차감)로 기록됐다 — 실제 손익이 통째로
+    지워진 것이다. 콴텍 경로는 먼저 고쳤고 키움 복제본에 남아 있었다. 판정은 청산가가
+    수수료 포함 평균단가와 0.01원 안에서 일치하는가로 한다(실시세가 그 값과 소수점까지
+    맞을 일은 없다). 손익이 0 근처라 합계는 거의 안 바뀌지만 **승률·건수·평균을
+    희석**하므로 뺀다(사용자 결정, 2026-11-12).
   - `stale_price` — 자동 매수가 오래된 종가로 진입 기록을 남긴 건.
     2026-06-08 10:58 배치 7종목의 진입가가 **4거래일 전(06-01) 종가와 원 단위까지
     정확히 일치**했다. 22분 뒤 모니터가 진짜 시세를 읽자 −7% 손절선이 즉시 발동해
@@ -174,6 +182,48 @@ def fill_rules(rts: Iterable[dict], bar_for, *, detected_at: str,
     return rules
 
 
+FABRICATED_KIND = "fabricated_exit"
+FABRICATED_TOL = 0.01      # 원 — 평균단가는 소수점까지 저장된다
+
+
+def fabricated_exit(rt: dict, tol: float = FABRICATED_TOL) -> Optional[str]:
+    """청산가가 수수료 포함 평균 매입단가와 일치하면 사유, 아니면 None(순수)."""
+    try:
+        qty = float(rt.get("qty") or 0)
+        cost = float(rt.get("cost") or 0)
+        sell = float(rt.get("sell_price") or 0)
+    except (TypeError, ValueError):
+        return None
+    if qty <= 0 or cost <= 0 or sell <= 0:
+        return None
+    avg = cost / qty
+    if abs(sell - avg) > tol:
+        return None
+    return (f"청산가 {sell:,.2f}원이 수수료 포함 평균단가와 일치 — "
+            f"시세가 아니라 평균단가로 기록된 청산")
+
+
+def fabricated_rules(rts: Iterable[dict], *, detected_at: str) -> list[dict]:
+    """지어낸 청산가 → 제외 규칙 목록(순수). 같은 매수의 규칙은 하나."""
+    rules, seen = [], set()
+    for rt in rts:
+        reason = fabricated_exit(rt)
+        if not reason:
+            continue
+        key = roundtrip_key(rt)
+        if key in seen:
+            continue
+        seen.add(key)
+        rules.append({
+            "slot": key[0], "ticker": key[1], "name": rt.get("name"),
+            "buy_at": rt.get("buy_at"), "sell_at": rt.get("sell_at"),
+            "kind": FABRICATED_KIND, "exclude": True, "reason": reason,
+            "detected_at": detected_at,
+            "pnl_at_detection": round(float(rt.get("pnl") or 0)),
+        })
+    return rules
+
+
 def merge_rules(existing: list[dict], new: list[dict]) -> tuple[list[dict], list[str]]:
     """새 규칙을 기존 목록에 합친다(순수). (합친 목록, 바뀐 것 설명).
 
@@ -233,6 +283,7 @@ def save_rules(rules: list[dict], path=None) -> None:
         tmp = p.parent / f".tmp_{p.name}"
         tmp.write_text(json.dumps({"rules": rules}, ensure_ascii=False, indent=2),
                        encoding="utf-8")
+        tmp.chmod(0o600)          # Private 상태 파일 — 새로 쓸 때 권한이 풀리지 않게
         tmp.replace(p)
     except Exception as e:  # noqa: BLE001
         log.warning("제외 규칙 저장 실패: %s", e)
@@ -275,8 +326,33 @@ def _cli() -> int:
     ap = argparse.ArgumentParser(description="성과 집계 제외 규칙 — 체결가 범위 검사")
     ap.add_argument("--scan-fills", action="store_true",
                     help="체결가가 그날 저가~고가 밖인 라운드트립을 찾는다(기본: 미리보기)")
+    ap.add_argument("--scan-fabricated", action="store_true",
+                    help="청산가가 평균단가와 일치하는(지어낸 청산가) 라운드트립을 찾는다")
     ap.add_argument("--apply", action="store_true", help="찾은 규칙을 규칙 파일에 반영한다")
     args = ap.parse_args()
+    if args.scan_fabricated:
+        import paper_db
+        import trade_analytics as ta
+
+        rts = ta.compute_roundtrips(paper_db.list_trades(limit=100000))
+        new = fabricated_rules(rts, detected_at=date.today().isoformat())
+        merged, changes = merge_rules(load_rules(), new)
+        print(f"라운드트립 {len(rts)}건 · 지어낸 청산가 {len(new)}건(매수 기준 키)")
+        for rule in new:
+            same_buy = [rt for rt in rts if roundtrip_key(rt) == rule_key(rule)]
+            print(f"  {rule['slot']} {rule['name']}({rule['ticker']}) 매수 {str(rule['buy_at'])[:16]} "
+                  f"→ 매도 {str(rule['sell_at'])[:16]} · 손익 {rule['pnl_at_detection']:+,}원 "
+                  f"· 같은 매수의 라운드트립 {len(same_buy)}건")
+        for c in changes:
+            print("  " + c)
+        if not changes:
+            print("  바뀔 것 없음")
+        if args.apply and changes:
+            save_rules(merged)
+            print(f"반영 — {default_path().name} ({len(merged)}개 규칙)")
+        elif changes:
+            print("미리보기입니다. 반영하려면 --apply")
+        return 0
     if not args.scan_fills:
         ap.print_help()
         return 0

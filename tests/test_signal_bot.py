@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 import math
-import pytest
 
 from pathlib import Path
 
@@ -664,3 +663,120 @@ def test_no_log_path_means_no_shadow_evaluation(monkeypatch):
                         lambda it, c, t: calls.append(it.strategy) or None)
     sb.scan(log_path=None)
     assert calls == ["stochrsi"]
+
+
+# ─── 조용히 사라지던 것들 (2026-11-12) ──────────────
+#
+# 코스닥 종목은 늘 `.KS`로 조회돼 빈 응답 → 로그 없이 건너뜀. NaN 종가 하나가 그 뒤
+# 모든 StochRSI를 NaN으로. 거래량이 없으면 "거래량 실린"이라 쓰고 통과. 일봉 조회
+# 실패는 "중립"으로 기록. 넷 다 **조용했다.**
+
+
+def test_a_kosdaq_ticker_is_found_under_the_kq_suffix(monkeypatch):
+    item = sb.WatchItem("코스닥종목", 5, "macd", "개인", code="247540")
+    asked = []
+
+    def fake_intraday(sym, *a, **k):
+        asked.append(sym)
+        return {"closes": [1.0] * 40, "volumes": [1.0] * 40} if sym.endswith(".KQ") else None
+
+    monkeypatch.setattr(sb, "_fetch_intraday_raw", fake_intraday)
+    monkeypatch.setattr(sb, "_YF_SYMBOL_CACHE", {})
+
+    sym, candles = sb.fetch_candles(item, "247540")
+
+    assert sym == "247540.KQ" and candles
+    assert asked == ["247540.KS", "247540.KQ"]
+    # 다음부터는 응답한 쪽만 묻는다
+    asked.clear()
+    sb.fetch_candles(item, "247540")
+    assert asked == ["247540.KQ"]
+
+
+def test_an_explicit_symbol_is_used_as_given(monkeypatch):
+    item = sb.WatchItem("달러", 5, "macd", "환율", yf_override="KRW=X")
+    assert sb.yf_symbols(item, None) == ["KRW=X"]
+
+
+def test_tickers_without_a_quote_are_counted_not_dropped_silently(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(sb, "signal_watchlist", lambda scope=None: [
+        sb.WatchItem("없는종목", 5, "macd", "개인", code="999999")])
+    monkeypatch.setattr(sb, "_fetch_intraday_raw", lambda sym, *a, **k: None)
+    monkeypatch.setattr(sb, "_YF_SYMBOL_CACHE", {})
+    with caplog.at_level(logging.WARNING, logger="signal_bot"):
+        assert sb.scan(log_path=None) == []
+    assert sb.LAST_SCAN_SKIPPED == ["없는종목"]
+    assert "건너뛴 종목 1개" in caplog.text
+
+
+def test_a_nan_close_does_not_poison_the_rest_of_the_series():
+    """NaN 하나가 Wilder 평활을 타고 그 뒤 모든 값을 NaN으로 만들었다."""
+    closes = [100.0 + i for i in range(80)]
+    volumes = [1000.0] * 80
+    closes[50] = float("nan")
+
+    clean, vols = sb.clean_candles(closes, volumes)
+
+    assert len(clean) == 79 == len(vols)
+    assert all(math.isfinite(c) for c in clean)
+    k, d = sb.compute_stoch_rsi(clean)
+    assert k[-1] is not None and math.isfinite(k[-1])
+
+
+def test_cleaning_keeps_closes_and_volumes_on_the_same_bars():
+    clean, vols = sb.clean_candles([1.0, None, 3.0, float("nan"), 5.0],
+                                   [10.0, 20.0, 30.0, 40.0, 50.0])
+    assert clean == [1.0, 3.0, 5.0] and vols == [10.0, 30.0, 50.0]
+
+
+def test_unknown_volume_is_not_reported_as_confirmed():
+    assert sb.volume_state([]) == "unknown"
+    assert sb.volume_state([0.0] * 30) == "unknown"            # 거래량이 없는 자산
+    assert sb.volume_state([100.0] * 20 + [float("nan")]) == "unknown"
+    assert sb.volume_state([100.0] * 20 + [500.0]) == "confirmed"
+    assert sb.volume_state([100.0] * 20 + [50.0]) == "weak"
+
+
+def test_a_failed_daily_fetch_is_logged_as_unknown_not_neutral(monkeypatch, tmp_path):
+    """일봉을 못 얻은 것을 '중립'으로 적으면 MTF 평가 표본에 섞인다."""
+    item = sb.WatchItem("X", 5, "macd", "지수", code="005930")
+    raw = sb.Signal("X", "005930", "MACD", "매수", "🟢", "사유", 100.0, 5)
+    monkeypatch.setattr(sb, "signal_watchlist", lambda scope=None: [item])
+    monkeypatch.setattr(sb, "_YF_SYMBOL_CACHE", {})
+    monkeypatch.setattr(sb, "_fetch_intraday_raw",
+                        lambda sym, *a, **k: {"closes": [1.0] * 40, "volumes": [1.0] * 40})
+    monkeypatch.setattr(sb, "_fetch_daily_raw", lambda sym, *a, **k: None)
+    monkeypatch.setattr(sb, "evaluate", lambda *a, **k: raw)
+    monkeypatch.setattr(sb, "MTF_ENABLED", True)
+    log_path = tmp_path / "signals.jsonl"
+
+    out = sb.scan(log_path=log_path)
+
+    assert len(out) == 1                                      # 필터는 통과시킨다
+    import json as _json
+    rows = [_json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["trend"] == sb.TREND_UNKNOWN
+
+
+def test_kosdaq_outcomes_are_fetched_under_kq(monkeypatch, tmp_path):
+    import signal_review as sv
+
+    asked = []
+
+    def fetch(sym):
+        asked.append(sym)
+        return [("2026-11-10", 100.0), ("2026-11-11", 101.0)] if sym.endswith(".KQ") else []
+
+    monkeypatch.setattr(sv, "first_per_key", lambda rows: rows)
+    monkeypatch.setattr(sv, "load_signals", lambda path=None: [
+        {"ticker": "247540", "at": "2026-11-10 10:00:00", "action": "매수",
+         "price": 100.0, "strategy": "MACD", "name": "코스닥종목"}])
+    monkeypatch.setattr(sv, "load_outcomes", lambda path=None: {})
+    monkeypatch.setattr(sv, "save_outcomes", lambda outcomes, path=None: None)
+    monkeypatch.setattr(sv, "evaluate_signal", lambda rec, series, horizons: {"ok": True})
+
+    outcomes, updated = sv.refresh(fetch=fetch)
+
+    assert asked == ["247540.KS", "247540.KQ"] and updated == 1

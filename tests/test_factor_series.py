@@ -354,3 +354,84 @@ def test_a_collected_month_is_refetched_after_quarantine(tmp_path):
 
     got = fs.collect(fetch, ["대형"], [(2026, 5)], have=fs.load_cache(p))
     assert calls and got["대형"]["2026-05"] == 2500.0
+
+
+# ─── 조회 실패는 휴장일이 아니다 (2026-11-12) ──────────────
+#
+# 실패도 빈 목록이었다. 월말 조회가 일시 오류로 비면 더 이른 날의 종가가
+# 「월말 종가」로 저장됐고, 「이미 있는 달은 건너뛴다」가 그것을 영구히 굳혔다.
+
+
+def test_a_failed_month_end_fetch_does_not_fall_back_to_an_earlier_day():
+    def fetch(bas_dd):
+        if bas_dd.endswith("29"):
+            return None                                   # 5월 29일(금) 조회 실패
+        if bas_dd.endswith("28"):
+            return [{"IDX_NM": "A", "CLSPRC_IDX": "100"}]   # 전날 값 — 월말이 아니다
+        return []
+
+    got = fs.collect(fetch, ["A"], [(2026, 5)], today="20261112")
+    assert got["A"] == {}                                 # 28일 값을 월말로 저장하지 않는다
+    assert got["__errors__"] == {"2026-05": "20260529"}
+
+
+def test_a_failed_month_is_fetched_again_on_the_next_run():
+    state = {"fail": True}
+
+    def fetch(bas_dd):
+        if bas_dd.endswith("29"):
+            return None if state["fail"] else [{"IDX_NM": "A", "CLSPRC_IDX": "110"}]
+        if bas_dd.endswith("28"):
+            return [{"IDX_NM": "A", "CLSPRC_IDX": "100"}]
+        return []
+
+    first = fs.collect(fetch, ["A"], [(2026, 5)], today="20261112")
+    state["fail"] = False
+    first.pop("__errors__")
+    second = fs.collect(fetch, ["A"], [(2026, 5)], have=first, today="20261112")
+    assert second["A"] == {"2026-05": 110.0} and "__errors__" not in second
+
+
+def test_a_holiday_still_walks_back_and_one_failure_does_not_stop_other_months():
+    def fetch(bas_dd):
+        if bas_dd.startswith("202604"):
+            return None                                   # 4월은 통째로 실패
+        return [{"IDX_NM": "A", "CLSPRC_IDX": "100"}] if bas_dd.endswith("28") else []
+
+    got = fs.collect(fetch, ["A"], [(2026, 4), (2026, 5)], today="20261112")
+    assert got["A"] == {"2026-05": 100.0}
+    assert list(got["__errors__"]) == ["2026-04"]
+
+
+def test_impossible_dates_are_not_requested():
+    calls = []
+
+    def fetch(bas_dd):
+        calls.append(bas_dd)
+        return [{"IDX_NM": "A", "CLSPRC_IDX": "100"}] if bas_dd.endswith("26") else []
+
+    fs.collect(fetch, ["A"], [(2010, 2)], today="20261112")
+    assert calls == ["20100228", "20100227", "20100226"]   # 31·30·29일은 부르지 않는다
+    assert fs.is_calendar_day("20240229") and not fs.is_calendar_day("20230229")
+
+
+def test_an_unfinished_month_is_not_stored_as_a_month_end():
+    """달이 끝나기 전에 받으면 그날 종가가 월말 종가로 굳는다."""
+    calls = []
+
+    def fetch(bas_dd):
+        calls.append(bas_dd)
+        return [{"IDX_NM": "A", "CLSPRC_IDX": "100"}]
+
+    got = fs.collect(fetch, ["A"], [(2026, 10), (2026, 11)], today="20261112")
+    assert list(got["A"]) == ["2026-10"]
+    assert got["__unfinished__"] == ["2026-11"]
+    assert all(c.startswith("202610") for c in calls)
+    assert fs.month_is_over(2026, 10, "20261101") and not fs.month_is_over(2026, 11, "20261130")
+
+
+def test_error_markers_are_not_saved_as_if_they_were_index_series(tmp_path):
+    p = tmp_path / "c.json"
+    fs.collect(lambda bas: None, ["A"], [(2026, 5)], path=p, today="20261112")
+    saved = json.loads(p.read_text(encoding="utf-8"))
+    assert "__errors__" not in saved and saved.get("A") == {}

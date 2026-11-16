@@ -201,8 +201,15 @@ def test_both_auto_buy_paths_check_price_sanity():
     # 문자열로 세면 **독스트링에 걸린다** — 실제로 두 번 그렇게 틀렸다.
     attrs = [n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)]
     names = [n.id for n in ast.walk(tree) if isinstance(n, ast.Name)]
-    assert attrs.count("check_batch") == 3, attrs.count("check_batch")
-    assert names.count("_fill_price_stale_block") == 2   # 호출 2(정의는 Name이 아니다)
+    # 2026-11-12: 키움·콴텍 승인 콜백의 실행 흐름이 `rebalance_exec.run_approval` 한 벌로 합쳐졌다.
+    # 스캔가 관문은 흐름에 한 번, 체결가 관문(`_fill_price_stale_block`)은 봇에 남아
+    # 흐름이 `deps.fill_stale_block`으로 부른다.
+    assert attrs.count("check_batch") == 1, attrs.count("check_batch")
+    assert names.count("_fill_price_stale_block") == 1   # 흐름에 넘기는 곳(정의는 Name이 아니다)
+    flow_tree = ast.parse((SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8"))
+    flow_attrs = [n.attr for n in ast.walk(flow_tree) if isinstance(n, ast.Attribute)]
+    assert flow_attrs.count("check_batch") == 1
+    assert flow_attrs.count("fill_stale_block") == 1
 
 
 def test_sell_paths_are_not_blocked():

@@ -30,7 +30,7 @@ from urllib.error import URLError, HTTPError
 
 # 같은 폴더의 corp_code_loader 사용
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from corp_code_loader import lookup, get_dart_key, ROOT  # noqa: E402
+from corp_code_loader import lookup, get_dart_key  # noqa: E402
 from storage_paths import PATHS  # noqa: E402
 
 # 분기 → DART reprt_code
@@ -69,7 +69,7 @@ def get_financials(corp_code: str, year: int, quarter: int, fs_div: str = "CFS")
     try:
         with urlopen(url, timeout=15) as r:
             data = json.loads(r.read().decode("utf-8"))
-    except (URLError, HTTPError) as e:
+    except (URLError, HTTPError):
         return None
 
     if data.get("status") != "000":
@@ -260,7 +260,7 @@ def print_one(r: dict) -> None:
         if rel > 0.001:
             print(f"  ⚠️ 정합성 경고: 자산({a:,}) ≠ 부채({l:,}) + 자본({e:,}) — 차이 {rel*100:.2f}%")
 
-    print(f"  ─────────────────────────")
+    print("  ─────────────────────────")
     if "ROE" in r:
         print(f"  ROE:        {r['ROE']:.2f}%")
     if "debt_ratio" in r:

@@ -4,7 +4,7 @@ weekly_kium_scan.py — 키움봇 v3 주간 자동 스캔 러너 (v3.24)
 
 매주 월요일 09:00 launchd가 자동 실행.
 흐름:
-  1. kium_bot.run(action="scan", with_crash_signals=True)
+  1. kium_bot.scan_universe 한 번 + 크래시 신호·비중 (compute_scan — 글·HTML 공용)
   2. HTML + TXT 리포트 → ``storage_paths``의 Private reports
   3. 텔레그램 푸시 (TELEGRAM_BOT_TOKEN + ALLOWED_TELEGRAM_USER_ID)
   4. Slack 웹훅 푸시 (SLACK_WEBHOOK_URL 환경변수 있을 때만)
@@ -18,9 +18,11 @@ weekly_kium_scan.py — 키움봇 v3 주간 자동 스캔 러너 (v3.24)
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import logging
 import os
+import re
 import sys
 import urllib.request
 from datetime import datetime
@@ -54,25 +56,32 @@ def _load_dotenv(path: Path) -> None:
                 os.environ[key] = val
 
 
-_load_dotenv(PROJECT / ".env")
-
-# ─── 로깅 설정 ───────────────────────────────────────
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler(LOG_DIR / "weekly_kium.out.log", encoding="utf-8"),
-    ],
-)
 log = logging.getLogger("weekly_kium_scan")
 
-# WARNING 이상 → err 로그에도 기록
-err_handler = logging.FileHandler(LOG_DIR / "weekly_kium.err.log", encoding="utf-8")
-err_handler.setLevel(logging.WARNING)
-logging.getLogger().addHandler(err_handler)
+
+def _setup_runtime() -> None:
+    """실행할 때만 `.env`를 읽고 로그 파일을 연다 — **import만으로는 아무것도 안 한다.**
+
+    예전에는 모듈 최상단에서 했다. 그래서 이 모듈을 import하는 테스트가 루트 로거에
+    운영 로그 파일 핸들러를 달았고, 그 뒤 **테스트 세션 전체의 WARNING**이
+    `weekly_kium.err.log`에 쌓였다(2026-11-12 발견: 3,500줄 중 상당수가 테스트의
+    가짜 오류 문구) — 운영 로그를 읽는 사람은 그것을 실제 장애로 읽는다.
+    """
+    _load_dotenv(PROJECT / ".env")
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(LOG_DIR / "weekly_kium.out.log", encoding="utf-8"),
+        ],
+    )
+    # WARNING 이상 → err 로그에도 기록
+    err_handler = logging.FileHandler(LOG_DIR / "weekly_kium.err.log", encoding="utf-8")
+    err_handler.setLevel(logging.WARNING)
+    logging.getLogger().addHandler(err_handler)
+
 
 # ─── 모듈 import ─────────────────────────────────────
 try:
@@ -84,32 +93,69 @@ except ImportError as e:
 
 # ─── 텔레그램 푸시 ──────────────────────────────────
 
-def _tg_send(token: str, chat_id: str, text: str) -> bool:
-    """Telegram Bot API sendMessage. 4000자 초과 시 자동 분할."""
-    MAX = 4000
-    chunks = [text[i : i + MAX] for i in range(0, len(text), MAX)]
+TG_CHUNK = 4000
+
+
+def build_tg_text(date_display: str, text_result: str) -> str:
+    """주간 스캔 푸시 본문(순수). **본문은 이스케이프하고 머리말 태그만 남긴다.**
+
+    `parse_mode="HTML"`로 보내는데 본문을 그대로 넣었다. 권고 문구에는 방어 규칙이
+    발동할 때만 맨 `<`가 들어간다 — "KOSPI < 200일선 → 균형(50%)",
+    "VKOSPI 18.0 < 20.7 …". 텔레그램은 그 메시지를 400(can't parse entities)으로
+    거절하므로, **하필 방어 규칙이 켜진 주에만 알림이 사라졌다.**
+    """
+    return (f"🗓 <b>주간 모멘텀 스캔 ({html.escape(date_display)})</b>\n"
+            f"{html.escape(text_result or '', quote=False)}")
+
+
+def split_lines(text: str, limit: int = TG_CHUNK) -> list[str]:
+    """줄 경계에서 나눈다(순수). 글자 수로 자르면 `&lt;` 같은 엔티티가 반으로 갈린다."""
+    chunks, cur = [], ""
+    for line in (text or "").split("\n"):
+        while len(line) > limit:                 # 한 줄이 한도를 넘는 드문 경우
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if cur and len(cur) + 1 + len(line) > limit:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _plain(chunk: str) -> str:
+    """HTML로 거절됐을 때 보낼 평문 — 태그를 걷고 엔티티를 되돌린다."""
+    return html.unescape(re.sub(r"</?b>", "", chunk))
+
+
+def _post(url: str, payload: dict) -> bool:
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-8"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return bool(json.loads(resp.read().decode()).get("ok"))
+
+
+def _tg_send(token: str, chat_id: str, text: str, *, post=_post) -> bool:
+    """Telegram Bot API sendMessage. 줄 경계에서 분할하고, HTML이 거절되면 평문으로 다시 보낸다."""
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     ok = True
-    for chunk in chunks:
-        payload = json.dumps(
-            {
-                "chat_id": chat_id,
-                "text": chunk,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-        )
+    for chunk in split_lines(text):
+        base = {"chat_id": chat_id, "disable_web_page_preview": True}
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                result = json.loads(resp.read().decode())
-                if not result.get("ok"):
-                    log.warning(f"텔레그램 응답 오류: {result}")
-                    ok = False
+            if post(url, {**base, "text": chunk, "parse_mode": "HTML"}):
+                continue
+            log.warning("텔레그램 응답 오류 — 평문으로 다시 보낸다")
+        except Exception as exc:
+            log.warning(f"텔레그램 HTML 전송 실패 (chat_id={chat_id}) — 평문 재시도: {exc}")
+        try:
+            if not post(url, {**base, "text": _plain(chunk)}):
+                ok = False
         except Exception as exc:
             log.error(f"텔레그램 전송 실패 (chat_id={chat_id}): {exc}")
             ok = False
@@ -241,7 +287,10 @@ def _signal_html(crash_signals: dict | None) -> str:
         return ""
     hits = crash_signals.get("hits", 0)
     rec = crash_signals.get("recommendation", "")
-    cls = "signal-crit" if hits >= 2 else ("signal-warn" if hits == 1 else "signal-ok")
+    # 못 잰 신호가 있으면 초록(정상)으로 칠하지 않는다.
+    undetermined = bool(crash_signals.get("undetermined"))
+    cls = ("signal-crit" if hits >= 2
+           else "signal-warn" if hits == 1 or undetermined else "signal-ok")
 
     vol = crash_signals.get("vol_spike", {})
     panic = crash_signals.get("market_panic", {})
@@ -351,6 +400,50 @@ def _bot_signal_path():
         return None
 
 
+def compute_scan(market: str, top_n: int, *, with_crash: bool = True,
+                 log_path=None) -> dict:
+    """**한 번만 스캔해서** 글·HTML 양쪽이 쓸 결과를 돌려준다.
+
+    예전에는 글을 얻으려고 `kium_bot.run()`으로 한 번, HTML 표와 기록을 위해
+    `scan_universe()`로 또 한 번 돌렸다. 200종목 시세 조회가 두 배였고, 두 번
+    사이에 시세·캐시가 달라지면 텔레그램 글의 Top N과 HTML·기록(봇 신호 원장)의
+    Top N이 서로 달랐다(2026-11-12). 이제 같은 결과로 둘 다 만든다.
+
+    반환: {text, results, crash_signals, weight, coverage, market, top_n}.
+    지수·VKOSPI 계산이 실패해도 스캔 결과와 글은 나간다(신호 없이).
+    """
+    top_n = max(1, min(50, int(top_n)))
+    market = (market or "KOSPI200").strip().upper()
+    if market not in kium_bot.VALID_MARKETS:
+        raise ValueError(f"지원하지 않는 universe: {market!r} "
+                         f"(허용: {sorted(kium_bot.VALID_MARKETS)})")
+    kium_bot.LAST_SCAN_COVERAGE.clear()
+    # **주간 스캔은 봇의 진짜 판단이다 — 남긴다(2026-09-02).** log_path가 그 기록
+    # 경로다. dry-run은 None을 넘겨 남기지 않는다(화면의 임시 스캔과 같은 이유).
+    results = kium_bot.scan_universe(market=market, top_n=top_n, log_path=log_path)
+    coverage = dict(kium_bot.LAST_SCAN_COVERAGE)
+
+    crash_signals: dict | None = None
+    weight: dict | None = None
+    if with_crash:
+        try:
+            kospi_close = kium_bot.fetch_kospi_close()
+            crash_signals = kium_bot.detect_crash_signals(
+                kospi_close=kospi_close, top_results=results
+            )
+            vkospi_v = kium_bot.fetch_vkospi_latest()
+            weight = kium_bot.compute_weight_recommendation(
+                vkospi=vkospi_v, kospi_close=kospi_close
+            )
+        except Exception as exc:
+            log.warning(f"crash_signals 계산 실패 — 결과만 출력: {exc}")
+    text = kium_bot.format_scan_result(
+        results, top_n=top_n, crash_signals=crash_signals, weight=weight,
+        coverage=coverage)
+    return {"text": text, "results": results, "crash_signals": crash_signals,
+            "weight": weight, "coverage": coverage, "market": market, "top_n": top_n}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="키움봇 v3 주간 스캔 러너 (v3.24)")
     ap.add_argument("--top",      type=int, default=20,       help="Top N 종목 (기본 20)")
@@ -358,6 +451,7 @@ def main() -> None:
     ap.add_argument("--no-crash", action="store_true",        help="crash_signals 계산 스킵")
     ap.add_argument("--dry-run",  action="store_true",        help="저장·푸시 없이 출력만")
     args = ap.parse_args()
+    _setup_runtime()
 
     date_str = datetime.now().strftime("%Y%m%d")
     log.info(f"=== 키움봇 주간 스캔 시작 ({date_str}) ===")
@@ -366,48 +460,35 @@ def main() -> None:
         f"no_crash={args.no_crash}, dry_run={args.dry_run}"
     )
 
-    # ── 1. 스캔 실행 ──────────────────────────────────
+    # ── 1. 스캔 실행 (한 번) ───────────────────────────
     with_crash = not args.no_crash
     try:
-        text_result, _ = kium_bot.run(
-            action="scan",
-            top_n=args.top,
-            market=args.market,
-            with_crash_signals=with_crash,
+        scan = compute_scan(
+            args.market, args.top, with_crash=with_crash,
+            log_path=None if args.dry_run else _bot_signal_path(),
         )
     except Exception as exc:
-        log.exception(f"kium_bot.run 실패: {exc}")
+        log.exception(f"키움 스캔 실패: {exc}")
+        # 실패도 알린다 — 조용히 끝나면 그 주의 스캔이 없었다는 것을 아무도 모른다
+        # (2026-11-09 09:00:01: 기상 직후 DNS가 안 올라와 스캔·푸시가 통째로 빠졌다).
+        # 종료 코드 1은 ops_probe의 launchd 검사가 본다.
+        if not args.dry_run:
+            push_telegram(build_tg_text(
+                datetime.now().strftime("%Y-%m-%d"),
+                f"❌ 키움봇 주간 스캔 실패: {type(exc).__name__}: {str(exc)[:300]}"))
         sys.exit(1)
 
+    text_result = scan["text"]
     print(text_result)
 
     if args.dry_run:
         log.info("dry-run 모드 — 저장·푸시 스킵")
         return
 
-    # ── 2. HTML용 상세 데이터 추출 ──────────────────────
-    crash_signals: dict | None = None
-    weight: dict | None = None
-    results_for_html: list[dict] = []
-
-    if with_crash:
-        try:
-            # **주간 스캔은 봇의 진짜 판단이다 — 남긴다(2026-09-02).**
-            # 화면에서 사람이 눌러 보는 임시 스캔은 남기지 않는다(top_n이
-            # 그때그때 달라 봇의 판단으로 오해된다).
-            results_for_html = kium_bot.scan_universe(
-                market=args.market, top_n=args.top,
-                log_path=_bot_signal_path())
-            kospi_close = kium_bot.fetch_kospi_close()
-            crash_signals = kium_bot.detect_crash_signals(
-                kospi_close=kospi_close, top_results=results_for_html
-            )
-            vkospi_v = kium_bot.fetch_vkospi_latest()
-            weight = kium_bot.compute_weight_recommendation(
-                vkospi=vkospi_v, kospi_close=kospi_close
-            )
-        except Exception as exc:
-            log.warning(f"HTML용 상세 데이터 추출 실패 — 텍스트 결과만 저장: {exc}")
+    # ── 2. 같은 결과를 HTML에도 쓴다 ────────────────────
+    crash_signals = scan["crash_signals"]
+    weight = scan["weight"]
+    results_for_html = scan["results"]
 
     # ── 3. HTML 리포트 생성 ──────────────────────────────
     html_result = make_html_report(
@@ -423,7 +504,7 @@ def main() -> None:
 
     # ── 5. 텔레그램 푸시 ────────────────────────────────
     date_display = datetime.now().strftime("%Y-%m-%d")
-    tg_text = f"🗓 <b>주간 모멘텀 스캔 ({date_display})</b>\n{text_result}"
+    tg_text = build_tg_text(date_display, text_result)
     sent = push_telegram(tg_text)
     if sent == 0:
         log.warning("텔레그램 푸시 실패 또는 환경변수 미설정")

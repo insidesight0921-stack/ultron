@@ -669,17 +669,39 @@ def test_detect_crash_signals_no_kospi_data():
     out = kb.detect_crash_signals(kospi_close=None, top_results=rows)
     # vol/panic은 None → hit=False, reversal만 hit
     assert out["hits"] == 1
+    # 못 잰 두 신호는 '안 걸림'이 아니라 미판정으로 남는다
+    assert out["determined"] is False
+    assert set(out["undetermined"]) == {"변동성 급등", "시장 패닉"}
+    assert "판정 불가 2개" in out["recommendation"]
+
+
+def test_detect_crash_signals_without_any_data_is_not_normal():
+    """**2026-11-12.** 지수가 없는데 "✅ 크래시 신호 없음 — 정상 운용"이 나갔다."""
+    out = kb.detect_crash_signals(kospi_close=None, top_results=[{"return_1m": 0.05}])
+    assert out["hits"] == 0
+    assert "정상 운용" not in out["recommendation"]
+    assert "판정 불가" in out["recommendation"]
+    # 전부 잰 날은 그대로 정상이다
+    full = kb.detect_crash_signals(
+        kospi_close=pd.Series([2500.0 + i for i in range(100)]),
+        top_results=[{"return_1m": 0.05}])
+    assert full["determined"] is True and "정상" in full["recommendation"]
 
 
 # ─── VKOSPI 비중 룰 ───────────────────────────────
 
 
 def test_weight_default_no_data():
-    """입력 없으면 디폴트 70/30 + reason='데이터 부족'."""
+    """입력 없으면 **보수 기본값 50/50** + reason='데이터 부족'.
+
+    예전 디폴트는 70/30 — 지수를 모르는 것이 '200일선 위'와 같은 값으로 나갔다.
+    """
     out = kb.compute_weight_recommendation()
-    assert out["equity_weight"] == 0.70
-    assert out["bond_weight"] == 0.30
+    assert out["equity_weight"] == 0.50
+    assert out["bond_weight"] == 0.50
+    assert out["determined"] is False
     assert "데이터 부족" in out["reason"]
+    assert "판정 불가" in out["reason"]
 
 
 def test_weight_kospi_above_ma_uses_70():
@@ -763,7 +785,6 @@ def test_thresholds_carry_their_measurement_provenance():
 def _cached_vkospi_closes():
     """수집된 캐시가 있으면 실측 계열, 없으면 None (CI에서는 없음)."""
     import json
-    from pathlib import Path
     root = Path(__file__).resolve().parents[1]
     files = sorted(
         (root / "data" / "shareable" / "cache" / "indices")
@@ -1078,3 +1099,153 @@ def test_the_weight_line_says_the_rule_is_unverified():
         weight={"equity_weight": 0.70, "bond_weight": 0.30, "reason": "테스트"})
     assert "권장 비중" in out
     assert ("미검증" in out) or ("미측정" in out) or ("검증됨" in out)
+
+
+# ─── 지수 폴백 경로도 같은 4일 규칙 (2026-11-12) ────────────
+
+
+def _days_ago(n: int) -> str:
+    return (kb.datetime.now() - kb.timedelta(days=n)).strftime("%Y%m%d")
+
+
+def test_kospi_fallback_refuses_a_series_that_stopped_weeks_ago(monkeypatch):
+    """수집기는 병합된 캐시를 돌려준다 — 상류가 멈추면 방금 받아도 끝이 3주 전이다."""
+    monkeypatch.setattr(
+        kb, "_collect_market_index",
+        lambda name, days: _index_payload(name, [2500.0] * 250, last_date=_days_ago(21)),
+    )
+    assert kb.fetch_kospi_close() is None
+
+
+def test_vkospi_fallback_refuses_a_stale_value(monkeypatch):
+    monkeypatch.setattr(
+        kb, "_collect_market_index",
+        lambda name, days: _index_payload(name, [18.5], last_date=_days_ago(9)),
+    )
+    assert kb.fetch_vkospi_latest() is None
+
+
+def test_index_fallback_uses_the_same_window_as_the_api_path(monkeypatch):
+    """4일 전 값은 두 경로 모두 통과, 5일 전 값은 두 경로 모두 탈락."""
+    for age, expected in ((kb.INDEX_MAX_AGE_DAYS, True), (kb.INDEX_MAX_AGE_DAYS + 1, False)):
+        payload = _index_payload("KOSPI", [2500.0] * 220, last_date=_days_ago(age))
+        monkeypatch.setattr(kb, "_collect_market_index", lambda name, days, p=payload: p)
+        assert (kb.fetch_kospi_close() is not None) is expected
+        assert (kb._recent_market_index_payload(payload) is not None) is expected
+
+
+def test_a_stale_index_makes_the_weight_undetermined_not_bullish(monkeypatch):
+    monkeypatch.setattr(
+        kb, "_collect_market_index",
+        lambda name, days: _index_payload(name, [2500.0] * 250, last_date=_days_ago(30)),
+    )
+    close = kb.fetch_kospi_close()
+    weight = kb.compute_weight_recommendation(vkospi=None, kospi_close=close,
+                                              thresholds=(60.6, 20.7))
+    signals = kb.detect_crash_signals(kospi_close=close, top_results=[])
+    assert weight["determined"] is False
+    assert weight["equity_weight"] == kb.UNKNOWN_EQUITY_WEIGHT
+    assert "판정 불가" in signals["recommendation"]
+
+
+def test_the_index_series_carries_its_last_observation_date(monkeypatch):
+    last = _days_ago(1)
+    monkeypatch.setattr(
+        kb, "_collect_market_index",
+        lambda name, days: _index_payload(name, [2500.0] * 250, last_date=last),
+    )
+    close = kb.fetch_kospi_close()
+    assert close.attrs["last_obs"] == last
+    signals = kb.detect_crash_signals(kospi_close=close, top_results=[])
+    assert signals["kospi_as_of"] == last
+    text = kb.format_scan_result(
+        [{"ticker": "000001", "name": "에이", "score": 0.1, "current_price": 100.0,
+          "return_1m": 0.01, "return_12m": 0.1}], crash_signals=signals)
+    assert "KOSPI 지수 기준일" in text
+
+
+# ─── 종목 시세의 마지막 봉을 본다 + 커버리지 (2026-11-12) ────────────
+
+
+def _ohlcv_payload(ticker, *, last_date, n=280, growth=1.001):
+    return {"ticker": ticker, "as_of": kb.datetime.now().strftime("%Y%m%d"),
+            "series": {"date": [last_date] * n,
+                       "close": [100.0 * (growth ** i) for i in range(n)]}}
+
+
+def test_the_close_frame_carries_the_last_bar_date_not_the_request_date():
+    frame = kb._close_frame(_ohlcv_payload("005930", last_date="20260917"))
+    assert frame.attrs["last_obs"] == "20260917"
+    assert len(frame) == 280
+
+
+def test_a_ticker_whose_bars_stopped_weeks_ago_is_not_scored(monkeypatch):
+    """요청일은 오늘인데 봉이 3주 전에 멈춘 종목 — 예전에는 점수와 「현재가」가 나갔다."""
+    fresh, stale = _days_ago(1), _days_ago(21)
+    frames = {"AAA": kb._close_frame(_ohlcv_payload("000001", last_date=fresh)),
+              "BBB": kb._close_frame(_ohlcv_payload("000002", last_date=stale, growth=1.01))}
+    monkeypatch.setattr(kb, "_load_ohlcv", lambda t, s, e: frames[t])
+
+    results, coverage = kb.scan_with_coverage(
+        top_n=10, universe=[("AAA", "에이"), ("BBB", "비")])
+
+    assert [r["ticker"] for r in results] == ["AAA"]      # 점수가 더 높았을 BBB는 빠진다
+    assert results[0]["as_of"] == fresh
+    assert coverage["universe"] == 2 and coverage["scored"] == 1
+    assert coverage["stale"] == 1
+    assert coverage["skipped"][0][0] == "BBB" and stale in coverage["skipped"][0][1]
+
+
+def test_coverage_separates_failed_short_and_undated_tickers(monkeypatch):
+    def fake(ticker, start, end):
+        if ticker == "ERR":
+            raise RuntimeError("timeout")
+        if ticker == "SHORT":
+            return pd.DataFrame({"종가": [100.0] * 10})
+        return _make_price_df(10.0)                      # 날짜 없는 주입 자료
+
+    monkeypatch.setattr(kb, "_load_ohlcv", fake)
+    results, coverage = kb.scan_with_coverage(
+        top_n=10, universe=[("ERR", "e"), ("SHORT", "s"), ("OK", "o")])
+    assert [r["ticker"] for r in results] == ["OK"]
+    assert (coverage["fetch_failed"], coverage["short"], coverage["stale"],
+            coverage["undated"]) == (1, 1, 0, 1)
+    assert coverage["as_of_max"] is None
+
+
+def test_scan_universe_keeps_its_return_type_and_leaves_the_coverage_behind(monkeypatch):
+    monkeypatch.setattr(kb, "_load_ohlcv", lambda t, s, e: _make_price_df(10.0))
+    results = kb.scan_universe(top_n=1, universe=[("AAA", "에이"), ("BBB", "비")])
+    assert isinstance(results, list) and len(results) == 1
+    assert kb.LAST_SCAN_COVERAGE["universe"] == 2 and kb.LAST_SCAN_COVERAGE["scored"] == 2
+
+
+def test_the_scan_text_states_how_many_tickers_were_left_out():
+    coverage = {"universe": 200, "scored": 120, "fetch_failed": 70, "short": 4,
+                "stale": 6, "undated": 0, "as_of_min": "20261109", "as_of_max": "20261112"}
+    text = kb.format_scan_result(
+        [{"ticker": "000001", "name": "에이", "score": 0.1, "current_price": 100.0,
+          "return_1m": 0.01, "return_12m": 0.1}], coverage=coverage)
+    assert "200종목 중 120종목 산출" in text
+    assert "시세 실패 70" in text and "시세 낡음 6" in text
+    assert "2026-11-09~2026-11-12" in text
+    assert "⚠️ 스캔" in text                       # 90% 미만은 경고로 표시
+    assert kb.format_coverage(None) == ""
+    full = kb.format_coverage({"universe": 2, "scored": 2, "as_of_min": "20261112",
+                               "as_of_max": "20261112"})
+    assert full.startswith("🧾") and "제외" not in full
+
+
+def test_run_reports_coverage_from_the_same_scan(monkeypatch):
+    monkeypatch.setattr(kb, "fetch_universe",
+                        lambda market="KOSPI200", force_refresh=False:
+                        [("AAA", "에이"), ("BBB", "비")])
+
+    def fake(ticker, start, end):
+        if ticker == "BBB":
+            raise RuntimeError("KRX down")
+        return _make_price_df(15.0)
+
+    monkeypatch.setattr(kb, "_fetch_ohlcv_raw", fake)
+    msg, _ = kb.run("scan", top_n=2)
+    assert "2종목 중 1종목 산출" in msg and "시세 실패 1" in msg

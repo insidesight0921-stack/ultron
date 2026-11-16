@@ -127,21 +127,29 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 def test_both_auto_buy_paths_write_tags():
     """키움·콴텍 두 자동 매수 경로 모두 태그를 남겨야 커버리지가 찬다."""
-    src = (SCRIPTS / "telegram_bot.py").read_text(encoding="utf-8")
-    kium, quant = _buy_callbacks(src)
-    # 주문을 만드는 모든 경로(즉시 체결 · 장외 큐 · 실시세 미확보 큐)에서 태그를 남긴다
-    assert kium.count("kium_tags(") >= 2 and "quant_tags(" not in kium
-    assert quant.count("quant_tags(") >= 2 and "kium_tags(" not in quant
-    assert "format_note(" in kium and "format_note(" in quant
+    # 2026-11-12: 키움·콴텍 승인 콜백의 실행 흐름이 `rebalance_exec.run_approval` 한 벌로 합쳐졌다.
+    # 전략별 태그 함수는 `Strategy.make_tagger`에 있고, 흐름은 주문을 만드는 모든 경로
+    # (즉시 체결 · 장외 큐 · 실시세 미확보 큐)에서 같은 `_safe_tags`를 거친다.
+    src = (SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8")
+    kium = src[src.index("def _kium_tagger"):src.index("def _quant_tagger")]
+    quant = src[src.index("def _quant_tagger"):src.index("def _kium_sold_suffix")]
+    assert "kium_tags(" in kium and "quant_tags(" not in kium
+    assert "quant_tags(" in quant and "kium_tags(" not in quant
+    flow = src[src.index("async def run_approval"):]
+    assert flow.count("_safe_tags(tagger, cand, spec)") >= 2     # 대기 주문 + 즉시 체결
+    assert "format_note(" in flow
+    kium_cb, quant_cb = _buy_callbacks(
+        (SCRIPTS / "telegram_bot.py").read_text(encoding="utf-8"))
+    assert "_rx.KIUM" in kium_cb and "_rx.QUANT" in quant_cb
 
 
 def test_tagging_failure_does_not_block_the_buy():
     """태그는 부가 정보다. 태그를 못 만들었다고 매수가 실패하면 안 된다."""
-    src = (SCRIPTS / "telegram_bot.py").read_text(encoding="utf-8")
-    for marker in ("kium_tags(", "quant_tags("):
-        i = src.index(marker)
-        window = src[max(0, i - 400):i + 200]
-        assert "except Exception" in window
+    # 2026-11-12: 태그 계산은 흐름의 `_safe_tags` 한 곳을 거친다(실행 검증은
+    # test_rebalance_exec.py::test_a_tagging_failure_does_not_block_the_buy).
+    src = (SCRIPTS / "rebalance_exec.py").read_text(encoding="utf-8")
+    safe = src[src.index("def _safe_tags"):src.index("async def run_approval")]
+    assert "except Exception" in safe and "return []" in safe
 
 
 def _buy_callbacks(src):

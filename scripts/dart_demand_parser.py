@@ -34,7 +34,6 @@ import re
 from typing import Optional
 import sys
 import zipfile
-import xml.etree.ElementTree as ET
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
@@ -42,7 +41,7 @@ from urllib.request import urlopen
 from urllib.error import URLError, HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from corp_code_loader import get_dart_key, ROOT  # noqa: E402
+from corp_code_loader import get_dart_key  # noqa: E402
 from storage_paths import PATHS  # noqa: E402
 
 SAMPLES_DIR = PATHS.shareable_samples_dir

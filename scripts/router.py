@@ -463,7 +463,11 @@ def route(query: str, history: list[dict] | None = None, model: str = MASTER_MOD
             resp = json.loads(r.read().decode("utf-8"))
     except Exception as e:
         log.exception(f"라우터 호출 실패: {e}")
-        return {"tool": "knowledge_bot", "args": {"query": query}, "mode": DEFAULT_MODE}
+        # `router_failed` — 라우터가 **판단하지 못했다**는 표식. 모델이 죽었거나
+        # 시간 초과인데 knowledge_bot으로 물러나면 "일정 잡아줘"가 지식 질문으로
+        # 바뀐다. 호출부가 이 표식으로 구분할 수 있게 한다.
+        return {"tool": "knowledge_bot", "args": {"query": query},
+                "mode": DEFAULT_MODE, "router_failed": True}
 
     text = resp.get("message", {}).get("content", "").strip()
     if not text:
@@ -480,9 +484,20 @@ def route(query: str, history: list[dict] | None = None, model: str = MASTER_MOD
         log.warning(f"라우터 JSON 파싱 실패 → knowledge_bot fallback. raw: {text[:200]!r}")
         return {"tool": "knowledge_bot", "args": {"query": query}, "mode": DEFAULT_MODE}
 
+    # **모양을 먼저 본다.** JSON은 맞는데 모양이 다른 출력(`args`가 문자열, `tool`이
+    # 목록, `mode`가 숫자)은 아래에서 AttributeError/TypeError를 내, 설계한 폴백
+    # 대신 "라우팅 실패"로 끝났다.
+    if not isinstance(action, dict):
+        log.warning(f"라우터 출력이 객체가 아님 → knowledge_bot fallback: {text[:200]!r}")
+        return {"tool": "knowledge_bot", "args": {"query": query}, "mode": DEFAULT_MODE}
     tool = action.get("tool")
-    args = action.get("args") or {}
-    mode = (action.get("mode") or DEFAULT_MODE).strip().lower()
+    if not isinstance(tool, str):
+        tool = None
+    args = action.get("args")
+    if not isinstance(args, dict):
+        args = {}
+    raw_mode = action.get("mode")
+    mode = (raw_mode if isinstance(raw_mode, str) and raw_mode else DEFAULT_MODE).strip().lower()
     if mode not in VALID_MODES:
         log.debug(f"알 수 없는 mode '{mode}' → {DEFAULT_MODE} fallback")
         mode = DEFAULT_MODE
@@ -983,13 +998,24 @@ def _as_action_key(t: str):
     return None
 
 
+_AS_LIST_CUE_RE = re.compile(
+    r"자동\s*작업|자동화|예약\s*작업|(?:작업|봇)\s*스케줄")
+_AS_DELETE_RE = re.compile(
+    r"(?:자동\s*작업|자동화\s*작업|예약\s*작업|(?<![가-힣])작업)"
+    r"\s*#?\s*(\d+)\s*(?:번)?\s*(삭제|취소|지워|중지|꺼)")
+
+
 def _detect_action_schedule(query: str):
     """자연어 → 봇작업 예약 op dict. 아니면 None."""
     if not query:
         return None
-    if re.search(r"자동\s*작업|자동화|예약\s*작업|스케줄", query) and re.search(r"목록|뭐 ?있|보여|리스트|알려", query):
+    # **가로채기는 좁게.** 예전에는 "스케줄"·"예약" 한 단어로도 걸렸다 —
+    # "이번주 스케줄 알려줘"가 자동작업 목록으로, "병원 예약 3번 취소해줘"가
+    # **자동작업 #3 삭제**로 갔다. 지우는 동작은 특히, 대상이 자동작업이라고
+    # 말한 경우에만 여기서 처리한다. 나머지는 LLM이 일정봇으로 보낸다.
+    if _AS_LIST_CUE_RE.search(query) and re.search(r"목록|뭐 ?있|보여|리스트|알려", query):
         return {"op": "list"}
-    m = re.search(r"(?:자동\s*작업|예약|스케줄|작업)\s*#?\s*(\d+)\s*(?:번)?\s*(삭제|취소|지워|중지|꺼)", query)
+    m = _AS_DELETE_RE.search(query)
     if m:
         op = "disable" if ("중지" in m.group(2) or "꺼" in m.group(2)) else "delete"
         return {"op": op, "id": int(m.group(1))}
@@ -1029,6 +1055,9 @@ def _validate_action_schedule(args: dict):
         t = args.get("time")
         if not (isinstance(t, str) and re.match(r"^\d{2}:\d{2}$", t)):
             return None
+        # 형식만 보면 "25:00"도 통과해 '등록 완료'가 나가고 영영 실행되지 않는다.
+        if not (0 <= int(t[:2]) <= 23 and 0 <= int(t[3:]) <= 59):
+            return None
         out = {"op": "add", "action": action, "freq": freq, "time": t}
         if freq == "weekly" and args.get("weekday") is not None:
             try:
@@ -1043,11 +1072,17 @@ def _validate_action_schedule(args: dict):
 
 _NEWS_CUE_RE = re.compile(r"뉴스|news|브리핑|다이제스트|헤드라인")
 _NEWS_ACT_RE = re.compile(r"요약|브리핑|다이제스트|정리|보여|알려|줘|업데이트|최신|헤드라인")
+_NEWS_BLOCK_RE = re.compile(
+    r"일정|회의|미팅|약속|잡아|등록해|메모|기록해|저장해|적어|노트")
 
 
 def _detect_news(query: str) -> bool:
     """IT/AI 뉴스 다이제스트 의도 결정론 감지."""
     if not query or not _NEWS_CUE_RE.search(query):
+        return False
+    # 일정·메모 요청은 뉴스가 아니다. "브리핑"이 단서와 동작 양쪽에 있어
+    # "내일 10시 팀 브리핑 일정 잡아줘"·"이 뉴스 내용 메모해줘"가 뉴스봇으로 갔다.
+    if _NEWS_BLOCK_RE.search(query):
         return False
     return bool(_NEWS_ACT_RE.search(query))
 
@@ -1068,6 +1103,13 @@ def _validate_news_args(args: dict) -> dict:
 _SI_TOPICS = {"access", "service", "bots", "automation",
               "signal", "rebalance", "scan", "performance", "feedback",
               "analysis", "edge", "signal_targets", "status"}
+
+
+_SI_ACCESS_RE = re.compile(
+    r"(?:로컬|사이트|웹|ui|대시보드|서버|봇|paper|페이퍼)\s*(?:사이트\s*)?(?:주소|url|링크)"
+    r"|로컬\s*사이트|접속\s*(?:정보|주소)"
+    r"|포트\s*(?:번호|몇|가\s|는\s)|몇\s*번\s*포트", re.I)
+_SI_ACCESS_BLOCK_RE = re.compile(r"메모|기록해|저장해|적어|일정")
 
 
 def _detect_system_info(query: str):
@@ -1109,7 +1151,9 @@ def _detect_system_info(query: str):
     if re.search(r"무슨\s*봇|어떤\s*봇|봇\s*목록|봇.*(돌고\s*있|실행\s*중)|"
                  r"돌고\s*있는\s*봇|실행\s*중인\s*봇|어떤\s*도구", q):
         return {"topic": "bots"}
-    if re.search(r"주소|포트|로컬\s*사이트|사이트\s*주소|접속\s*정보", q):
+    # "주소"·"포트" 한 단어로는 잡지 않는다 — "내 **포트**폴리오 원칙", "삼성전자
+    # 리**포트** 메모", "회사 **주소** 변경 메모"가 전부 접속 주소 응답으로 갔다.
+    if _SI_ACCESS_RE.search(q) and not _SI_ACCESS_BLOCK_RE.search(q):
         return {"topic": "access"}
     if re.search(r"paper", q, re.I) and re.search(
             r"주소|사이트|어디|접속|열|url|링크", q, re.I):

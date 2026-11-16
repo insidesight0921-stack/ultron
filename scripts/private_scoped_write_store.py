@@ -13,7 +13,7 @@ import json
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from private_write_contract import (
@@ -56,6 +56,19 @@ class ScopedWritePreflight:
     result: dict[str, object] | None
 
 
+# 스키마 DDL은 **프로세스당·DB 파일당 한 번**만 돌린다(2026-11-12). 이전에는 연결을 열
+# 때마다 공통 테이블 3개의 `CREATE TABLE IF NOT EXISTS`와 도메인 스키마
+# (`paper_db._ensure_schema`·`schedule_bot._ensure_schema`)를 다시 돌렸다 — 쓰기 1건이
+# preflight→submit→approve→apply로 연결 4개를 여니 DDL도 4번씩 돌았다.
+# 키에 inode를 넣는 이유: 같은 경로에 **다른 파일**이 놓이면(복구·테스트의 재생성)
+# 캐시가 "이미 했다"고 거짓말하면 안 된다.
+_SCHEMA_READY: set[tuple[str, int, int]] = set()
+
+# 더 이상 상태가 바뀌지 않는 intent. `expired`는 버전 충돌·적용 실패로 닫힌 것이다.
+TERMINAL_INTENT_STATES = ("applied", "rejected", "expired")
+PURGED_PAYLOAD_JSON = "{}"
+
+
 class ScopedApprovalWriteStore:
     """Common pending→approved→applied lifecycle with per-scope versions."""
 
@@ -83,8 +96,25 @@ class ScopedApprovalWriteStore:
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA busy_timeout=5000")
         con.execute("PRAGMA foreign_keys=ON")
-        self._ensure_schema(con)
+        try:
+            key = self._schema_cache_key()
+            if key not in _SCHEMA_READY:
+                self._ensure_schema(con)
+                if key is not None:
+                    _SCHEMA_READY.add(key)
+        except Exception:
+            # 스키마 준비가 실패한 연결을 호출자에게 넘기지도, 열어 둔 채 버리지도 않는다.
+            con.close()
+            raise
         return con
+
+    def _schema_cache_key(self) -> tuple[str, int, int] | None:
+        """(도메인 클래스, 장치, inode). stat이 안 되면 None — 캐시하지 않고 매번 돌린다."""
+        try:
+            stat = self.db_path.stat()
+        except OSError:
+            return None
+        return (type(self).__qualname__, stat.st_dev, stat.st_ino)
 
     def _ensure_schema(self, con: sqlite3.Connection) -> None:
         con.executescript(
@@ -659,6 +689,67 @@ class ScopedApprovalWriteStore:
         finally:
             con.close()
         return [{key: row[key] for key in row.keys() if row[key] is not None} for row in rows]
+
+    def purge_terminal_intent_bodies(
+        self,
+        *,
+        older_than_days: int,
+        now: datetime | None = None,
+    ) -> int:
+        """끝난 intent의 본문(`payload_json`·`result_json`)을 비운다 → 비운 행 수.
+
+        intent 테이블은 일정 제목·메모, 거래 메모를 **영구히** 들고 있었다. 사용자가
+        `schedule.delete`로 일정을 지워도 그 제목과 메모는 여기 남았다 — 지웠다고 믿는
+        데이터가 다른 테이블에 살아 있는 셈이다(2026-11-12 검토).
+
+        남기는 것: 행 자체와 `idempotency_key_hash`·`fingerprint`·`state`·버전·시각.
+        그래서 비운 뒤에도 같은 Idempotency-Key 재사용은 여전히 충돌/재생으로 판정되고
+        **두 번 적용되지 않는다.** 대신 N일이 지난 요청을 같은 키로 다시 보내면 결과
+        본문이 없는 `applied`가 돌아온다(클라이언트는 이를 형식 오류로 거부한다).
+        감사 로그(`private_scoped_write_audit`)에는 원래 본문이 없으므로 건드리지 않는다.
+
+        이 store 인스턴스의 도메인(`resource_name`) 행만 지운다. 스케줄에 걸려 있지
+        않다 — 운영자가 부르는 함수다.
+        """
+        if isinstance(older_than_days, bool) or not isinstance(older_than_days, int):
+            raise ValueError("older_than_days must be an integer")
+        if older_than_days < 1:
+            raise ValueError("older_than_days must be at least 1")
+        moment = now or self._now()
+        if moment.tzinfo is None:
+            raise ValueError("now must be timezone-aware")
+        cutoff = (
+            moment.astimezone(timezone.utc) - timedelta(days=older_than_days)
+        ).isoformat()
+        placeholders = ",".join("?" for _ in TERMINAL_INTENT_STATES)
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            # 시각은 모두 `_now().isoformat()`(UTC, +00:00)로 적으므로 문자열 비교가
+            # 시간 순서와 같다. rejected·expired는 종료 시각 열이 없어 생성 시각으로 잰다.
+            purged = con.execute(
+                f"""UPDATE private_scoped_write_intents
+                    SET payload_json = ?, result_json = NULL
+                    WHERE resource_name = ?
+                      AND state IN ({placeholders})
+                      AND COALESCE(applied_at, approved_at, created_at) < ?
+                      AND (payload_json != ? OR result_json IS NOT NULL)""",
+                (
+                    PURGED_PAYLOAD_JSON,
+                    self.resource_name,
+                    *TERMINAL_INTENT_STATES,
+                    cutoff,
+                    PURGED_PAYLOAD_JSON,
+                ),
+            ).rowcount
+            con.commit()
+            return int(purged)
+        except Exception:
+            if con.in_transaction:
+                con.rollback()
+            raise
+        finally:
+            con.close()
 
     def get_record(self, approval_id: str, *, scope_value: object) -> ScopedWriteRecord:
         con = self._connect()

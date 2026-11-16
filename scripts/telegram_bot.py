@@ -51,7 +51,13 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 PROJECT = Path(__file__).resolve().parent.parent
-load_dotenv(PROJECT / ".env")
+# `.env`는 **import 시점에** 읽어야 한다 — 아래에서 import하는 모듈들이 로드되면서
+# 환경변수를 상수로 굳힌다(`exit_rules.STOP_PCT`, `paper_db.DEFAULT_SEED_KRW` …).
+# main()으로 미루면 손절선 같은 값이 조용히 기본값으로 돌아간다.
+# 읽기만 하고, 값이 없다고 여기서 죽지는 않는다(검증은 `load_config` → `main`).
+# `ULTRON_SKIP_DOTENV=1`이면 건너뛴다 — 환경 없는 import를 시험할 때 쓴다.
+if os.environ.get("ULTRON_SKIP_DOTENV", "").strip() != "1":
+    load_dotenv(PROJECT / ".env")
 
 # 공용 모듈
 sys.path.insert(0, str(PROJECT / "scripts"))
@@ -82,11 +88,14 @@ from private_write_runtime import (  # noqa: E402
 from private_write_cutover import PrivateWriteCutoverError  # noqa: E402
 from private_write_readiness import PrivateWriteReadinessError  # noqa: E402
 import telegram_notify  # noqa: E402  # v3.56 기동 실패 알림(봇과 독립)
+import tg_send as _tg  # noqa: E402  # 공용 발송(분할·평문 재발송·성공 집계)
+import tg_guard as _guard  # noqa: E402  # 핸들러 진입 가드(화이트리스트·빈 메시지)
+import rebalance_exec as _rx  # noqa: E402  # 승인 실행 흐름(키움·콴텍 공용)
+from tg_send import TELEGRAM_MAX, split_for_telegram  # noqa: E402,F401  (기존 이름 유지)
 from kium_bot import run as kium_run, scan_universe as kium_scan  # noqa: E402
 from quant_bot import (
     run as quant_run,
-    recommend_top_n as quant_recommend,
-    snapshot as quant_snapshot,
+    recommend_bundle as quant_recommend_bundle,
 )  # noqa: E402  # v3.22 콴텍봇
 from ipo_bot import (
     fetch_ipo_schedule,
@@ -120,28 +129,53 @@ from telegram.ext import (  # noqa: E402
 
 # ─── 설정 ────────────────────────────────────────────
 
+# **import만으로는 죽지 않는다(2026-11-12).** 예전에는 토큰·허용 ID가 없으면 모듈
+# 최상단에서 `sys.exit`했다. 테스트·도구가 이 모듈을 import하는 것만으로 프로세스가
+# 끝났고, 그래서 테스트마다 가짜 환경변수를 먼저 심어야 했다. 검증과 종료는
+# `main()`이 `load_config()`로 한다.
+#
+# import 시점의 값은 "환경에 있으면 그 값, 없으면 닫힌 기본값"이다. 허용 목록이
+# 비어 있으면 아무도 통과하지 못한다(`is_authorized`) — 열린 채로 뜨지 않는다.
+
+
+class ConfigError(RuntimeError):
+    """봇을 띄울 수 없는 설정. 메시지는 사용자에게 그대로 보여준다."""
+
+
+def parse_allowed_ids(raw: str) -> set[int]:
+    """"1, 2,3" → {1, 2, 3}(순수). 숫자가 아니면 ValueError."""
+    return {int(x.strip()) for x in (raw or "").split(",") if x.strip()}
+
+
+def load_config(environ=None) -> "tuple[str, set[int]]":
+    """(토큰, 허용 user_id 집합). 빠졌거나 틀리면 `ConfigError`."""
+    env = os.environ if environ is None else environ
+    token = str(env.get("TELEGRAM_BOT_TOKEN", "")).strip()
+    raw_allowed = str(env.get("ALLOWED_TELEGRAM_USER_ID", "")).strip()
+    if not token:
+        raise ConfigError("TELEGRAM_BOT_TOKEN 미설정. .env 확인.")
+    if not raw_allowed:
+        raise ConfigError("ALLOWED_TELEGRAM_USER_ID 미설정. 보안상 화이트리스트 필수.")
+    try:
+        allowed = parse_allowed_ids(raw_allowed)
+    except ValueError:
+        raise ConfigError(
+            f"ALLOWED_TELEGRAM_USER_ID 파싱 실패 (숫자 콤마 구분): {raw_allowed!r}") from None
+    if not allowed:
+        raise ConfigError("ALLOWED_TELEGRAM_USER_ID에 유효한 ID 없음.")
+    return token, allowed
+
+
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 RAW_ALLOWED = os.getenv("ALLOWED_TELEGRAM_USER_ID", "").strip()
-
-if not TOKEN:
-    sys.exit("❌ TELEGRAM_BOT_TOKEN 미설정. .env 확인.")
-if not RAW_ALLOWED:
-    sys.exit("❌ ALLOWED_TELEGRAM_USER_ID 미설정. 보안상 화이트리스트 필수.")
-
 try:
-    ALLOWED_IDS: set[int] = {
-        int(x.strip()) for x in RAW_ALLOWED.split(",") if x.strip()
-    }
+    ALLOWED_IDS: set[int] = parse_allowed_ids(RAW_ALLOWED)
 except ValueError:
-    sys.exit(f"❌ ALLOWED_TELEGRAM_USER_ID 파싱 실패 (숫자 콤마 구분): {RAW_ALLOWED!r}")
-
-if not ALLOWED_IDS:
-    sys.exit("❌ ALLOWED_TELEGRAM_USER_ID에 유효한 ID 없음.")
+    ALLOWED_IDS = set()      # 틀린 값이면 닫아 둔다. main()이 이유를 말하고 끝낸다.
 
 WIKI = VAULT / "wiki"
 RAW_INBOX = VAULT / "raw" / "inbox"
 
-TELEGRAM_MAX = 4096
 URL_RE = re.compile(r"^https?://\S+", re.IGNORECASE)
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -195,17 +229,20 @@ KNOWLEDGE_HISTORY_TURNS = 6
 # 멀티턴 메모리 (chat_id 단위)
 memory = ChatMemory(max_turns=12)
 
-# 로깅
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    level=logging.INFO,
-)
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("telegram.ext.Updater").setLevel(logging.WARNING)
-logging.getLogger("apscheduler").setLevel(logging.WARNING)
-logging.getLogger("trafilatura").setLevel(logging.WARNING)
-logging.getLogger("pdfminer").setLevel(logging.WARNING)
+# 로깅 — 설정은 `main()`에서 한다. import만으로 루트 로거를 바꾸지 않는다.
 log = logging.getLogger("telegram_bot")
+
+
+def _configure_logging() -> None:
+    logging.basicConfig(
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        level=logging.INFO,
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("telegram.ext.Updater").setLevel(logging.WARNING)
+    logging.getLogger("apscheduler").setLevel(logging.WARNING)
+    logging.getLogger("trafilatura").setLevel(logging.WARNING)
+    logging.getLogger("pdfminer").setLevel(logging.WARNING)
 
 # main()에서만 설정한다. bundle 환경키가 없으면 계속 None이며 기존 직접 쓰기를 유지한다.
 _PRIVATE_WRITE_CLIENT = None
@@ -238,6 +275,36 @@ def _runtime_paper_slot_summary(slot_id: int) -> dict | None:
             None,
         )
     return _pdb.slot_summary(slot_id)
+
+
+def _post_exit_snapshot(
+    slot_id: int, cash_before: float, positions_before: list[dict], sold: set
+) -> tuple[float, list[dict]]:
+    """청산 **뒤**의 (슬롯 현금, 보유 포지션). 신규 매수 예산은 이 값으로 잡는다.
+
+    청산 전 스냅샷으로 예산을 잡으면 방금 판 금액이 보유에 남고 현금에는 안 잡힌다.
+    목표 비중에 맞춰져 있던 슬롯은 예산이 0이 되어 신규 매수가 조용히 사라졌고(키움),
+    현금만 다시 읽던 쪽은 판 금액이 현금·보유에 두 번 잡혔다(콴텍).
+
+    재조회가 실패하면 **작게 잡히는 쪽**으로 물러난다 — 현금은 청산 전 값, 보유는
+    판 종목만 뺀 목록. 예산이 줄 뿐 늘지는 않는다.
+    """
+    try:
+        refreshed = _runtime_paper_slot_summary(int(slot_id))
+        cash = (
+            float(refreshed.get("current_capital", cash_before))
+            if refreshed
+            else float(cash_before or 0)
+        )
+    except Exception:
+        log.warning("청산 후 슬롯 현금 재조회 실패 — 청산 전 값 사용", exc_info=True)
+        cash = float(cash_before or 0)
+    try:
+        positions = _list_runtime_paper_positions(slot=int(slot_id))
+    except Exception:
+        log.warning("청산 후 포지션 재조회 실패 — 판 종목만 제외", exc_info=True)
+        positions = [p for p in (positions_before or []) if p.get("ticker") not in sold]
+    return cash, positions
 
 
 async def _execute_private_paper_write(
@@ -331,6 +398,49 @@ def _direct_paper_write(fn, *args, **kwargs):
     return fn(*args, **kwargs)
 
 
+async def _paper_write(direct_fn, *, action: str, caller: str, slot_id: int,
+                       actor_id: object, source_event_id: object, item_key: object,
+                       ticker: str, quantity: int, price: float,
+                       name: str | None = None, notes: str | None = None,
+                       user_approved: bool, policy_approved: bool):
+    """페이퍼 원장 쓰기의 **단일 통로** — executor가 있으면 Private API, 없으면 직접 쓰기.
+
+    2026-11-12 전에는 "executor가 없으면 직접, 있으면 Private API" 분기가 7곳에
+    복사돼 있었다. 복사본마다 달랐다 — 장중 모니터·승인 콜백은 직접 쓰기(SQLite)를
+    **이벤트 루프 위에서** 했고, 대기 큐 체결은 `notes`를 위치 인자로 넘겨
+    `record_buy`의 `fees` 자리에 꽂았다.
+
+    - executor 판단은 여기 한 곳에서만 한다. 직접 쓰기는 executor가 없을 때만 닿고,
+      잠금 검사(`_direct_paper_write`)를 반드시 거친다.
+    - 어느 쪽이든 블로킹 구간은 스레드에서 돈다.
+    - `direct_fn`(`_pdb.record_buy`/`_pdb.record_sell`)은 **호출부가 넘긴다.** "어느
+      함수가 원장에 쓰는가"가 호출부에 보여야 `PAPER_DIRECT_WRITER_INVENTORY` 대조
+      (`test_paper_trade_identity`)가 계속 호출부 단위로 감시할 수 있다.
+    """
+    if _PRIVATE_PAPER_WRITE_EXECUTOR is None:
+        if action == "buy":
+            args = (int(slot_id), ticker, name or ticker, quantity, price)
+        else:
+            args = (int(slot_id), ticker, quantity, price)
+        return await asyncio.to_thread(
+            _direct_paper_write, direct_fn, *args, notes=notes)
+    return await _execute_private_paper_write(
+        caller=caller, action=action, slot_id=int(slot_id), actor_id=actor_id,
+        source_event_id=source_event_id, item_key=item_key, ticker=ticker,
+        name=name, quantity=quantity, price=price, notes=notes,
+        user_approved=user_approved, policy_approved=policy_approved)
+
+
+async def _paper_buy(direct_fn, **kwargs):
+    """매수 기록. `direct_fn`은 `_pdb.record_buy`."""
+    return await _paper_write(direct_fn, action="buy", **kwargs)
+
+
+async def _paper_sell(direct_fn, **kwargs):
+    """매도 기록. `direct_fn`은 `_pdb.record_sell`."""
+    return await _paper_write(direct_fn, action="sell", **kwargs)
+
+
 def _start_private_write_runtime() -> None:
     """번들을 싣는다. 게이트가 막으면 **쓰기만 잠그고 봇은 계속 뜬다.**
 
@@ -399,24 +509,36 @@ def deny_log(update: Update, action: str) -> None:
     log.warning(f"⛔ 접근 거부 [{action}] user_id={uid} username={uname}")
 
 
-def split_for_telegram(text: str, limit: int = TELEGRAM_MAX) -> list[str]:
-    if len(text) <= limit:
-        return [text]
-    parts: list[str] = []
-    current = ""
-    for line in text.splitlines(keepends=True):
-        if len(current) + len(line) > limit:
-            if current:
-                parts.append(current)
-            while len(line) > limit:
-                parts.append(line[:limit])
-                line = line[limit:]
-            current = line
-        else:
-            current += line
-    if current:
-        parts.append(current)
-    return parts
+def _authorized_cmd(action: str):
+    """명령·메시지 핸들러 가드(`tg_guard.command`).
+
+    허용 사용자가 아니면 `deny_log` + 같은 거절 문구, `update.message`가 없으면
+    (수정된 메시지 등) 조용히 무시한다. `is_authorized`·`deny_log`는 **부를 때** 찾는다 —
+    테스트가 모듈 속성을 갈아 끼워도 따라간다.
+    """
+    return _guard.command(
+        action,
+        authorized=lambda update: is_authorized(update),
+        on_deny=lambda update, act: deny_log(update, act))
+
+
+def _authorized_cb(action: str):
+    """버튼 핸들러 가드(`tg_guard.callback`). 화이트리스트를 먼저 보고, 응답 실패는 삼킨다."""
+    return _guard.callback(
+        action,
+        authorized=lambda update: is_authorized(update),
+        on_deny=lambda update, act: deny_log(update, act))
+
+
+async def _broadcast(ctx, text: str, *, what: str, to=None, **kwargs) -> "_tg.SendResult":
+    """허용 사용자 전원(또는 `to`)에게 보낸다. 분할·평문 재발송·실패 격리는 `tg_send`가 한다.
+
+    돌려주는 `SendResult.delivered`가 "누구에게든 도착했다"이다 — 보냈다고 기록하는
+    일은 이 값을 본 **뒤에** 한다.
+    """
+    return await _tg.broadcast(
+        ctx.bot, ALLOWED_IDS if to is None else to, text,
+        what=what, logger=log, **kwargs)
 
 
 def format_sources(chunks: list[dict]) -> str:
@@ -528,35 +650,23 @@ HELP = (
 )
 
 
+@_authorized_cmd("/start")
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        deny_log(update, "/start")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
     await update.message.reply_text(WELCOME)
 
 
+@_authorized_cmd("/help")
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        deny_log(update, "/help")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
     await update.message.reply_text(HELP)
 
 
+@_authorized_cmd("/ping")
 async def cmd_ping(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        deny_log(update, "/ping")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
     await update.message.reply_text("pong 🏓")
 
 
-async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        deny_log(update, "/status")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
+def _status_text(chat_id: str) -> str:
+    """`/status` 본문. lancedb 연결·일정 DB 조회가 동기라 **스레드에서 부른다**."""
     try:
         import lancedb
         from ask import DB_PATH, TABLE_NAME
@@ -568,7 +678,6 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             else 0
         )
         inbox_count = len(list(RAW_INBOX.glob("*.md"))) if RAW_INBOX.exists() else 0
-        chat_id = str(update.effective_chat.id)
         my_turns = len(memory.history(chat_id))
         all_chats = len(memory.stats())
         # 일정봇 통계
@@ -605,15 +714,18 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         )
     except Exception as e:
         msg = f"⚠️ 상태 확인 실패: {e}"
+    return msg
+
+
+@_authorized_cmd("/status")
+async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = await asyncio.to_thread(_status_text, str(update.effective_chat.id))
     await update.message.reply_text(msg)
 
 
+@_authorized_cmd("/clear")
 async def cmd_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """대화 메모리 초기화."""
-    if not is_authorized(update):
-        deny_log(update, "/clear")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
     chat_id = str(update.effective_chat.id)
     cleared = memory.clear(chat_id)
     if cleared:
@@ -689,12 +801,9 @@ def _setup_agent_tools() -> None:
     log.info(f"🤖 에이전트 도구 {len(agent_bot.list_tools())}개 등록")
 
 
+@_authorized_cmd("/agent")
 async def cmd_agent(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """/agent <명령> — 도구를 조합해 다단계 수행(로컬 Gemma)."""
-    if not is_authorized(update):
-        deny_log(update, "/agent")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
     task = " ".join(ctx.args).strip() if ctx.args else ""
     if not task:
         await update.message.reply_text(
@@ -713,11 +822,8 @@ async def cmd_agent(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await notice.edit_text((ans or "(빈 응답)")[:4000])
 
 
+@_authorized_cmd("/note")
 async def cmd_note(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        deny_log(update, "/note")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
 
     full = update.message.text or ""
     parts = full.split(maxsplit=1)
@@ -750,11 +856,8 @@ async def cmd_note(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     log.info(f"📝 /note 저장 user_id={update.effective_user.id} len={len(content)}")
 
 
+@_authorized_cmd("/notes")
 async def cmd_notes(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        deny_log(update, "/notes")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
 
     args = ctx.args
     n = 10
@@ -764,7 +867,7 @@ async def cmd_notes(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         except ValueError:
             pass
 
-    files = list_recent_wiki_notes(n)
+    files = await asyncio.to_thread(list_recent_wiki_notes, n)   # 볼트 전체 rglob — 루프 밖에서
     if not files:
         await update.message.reply_text("wiki/ 에 노트 없음.")
         return
@@ -787,11 +890,8 @@ async def cmd_notes(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(part)
 
 
+@_authorized_cmd("/search")
 async def cmd_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        deny_log(update, "/search")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
 
     args = ctx.args
     if not args:
@@ -909,11 +1009,8 @@ def _ext_to_lang(ext: str) -> str:
     }.get(ext, "")
 
 
+@_authorized_cmd("document")
 async def handle_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        deny_log(update, "document")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
 
     doc = update.message.document
     if not doc:
@@ -1013,11 +1110,8 @@ async def handle_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
 # ─── 일반 텍스트 → 라우터 ────────────────────────────
 
 
+@_authorized_cmd("text")
 async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        deny_log(update, "text")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
 
     user = update.effective_user
     chat_id = str(update.effective_chat.id)
@@ -1093,6 +1187,15 @@ async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         log.exception("라우터 호출 실패")
         await notice.edit_text(f"❌ 라우팅 실패: {e}")
+        return
+
+    if action.get("router_failed"):
+        # 라우터가 **판단하지 못했다**(모델 다운·시간 초과). 폴백 dict는 knowledge_bot을
+        # 가리키지만 그건 판단이 아니다 — 그대로 흘려보내면 "일정 잡아줘"가 위키 검색
+        # 답으로 돌아오고, 사용자는 봇이 못 알아들은 줄 안다. 못 알아들은 게 아니라
+        # 판단을 못 한 것이므로 그렇게 말하고 끝낸다(mode 기록도 남기지 않는다).
+        log.warning("라우터 실패 — 도구로 넘기지 않고 안내만 합니다")
+        await notice.edit_text("라우터가 응답하지 않습니다 — 잠시 후 다시 시도해 주세요")
         return
 
     tool = action["tool"]
@@ -1322,7 +1425,8 @@ async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     elif tool == "system_info":
         await notice.edit_text(f"{mode_emoji}🛰 시스템 상태 확인 중...")
         try:
-            answer = _sysinfo.answer(args.get("topic"))
+            # 동기 호출이고 주제에 따라 LLM(120초 제한)까지 탄다 — 루프 밖에서
+            answer = await asyncio.to_thread(_sysinfo.answer, args.get("topic"))
         except Exception as e:
             log.exception("system_info 실패")
             answer = f"❌ 시스템 정보 조회 오류: {e}"
@@ -1387,12 +1491,9 @@ async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     log.info(f"✅ 응답 완료 chat_id={chat_id} tool={tool} mode={mode} len={len(final)}")
 
 
+@_authorized_cmd("non-text")
 async def handle_other(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """사진/음성/스티커 — Document는 별도 핸들러가 처리."""
-    if not is_authorized(update):
-        deny_log(update, "non-text")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
     await update.message.reply_text(
         "📎 사진/음성/스티커는 처리하지 않습니다.\n"
         ".md/.txt/.pdf 또는 코드 파일(.py/.js/.ts/.go 등) 업로드는 가능합니다."
@@ -1455,23 +1556,59 @@ async def _run_quant(fn, *args, timeout: float | None = None, **kwargs):
         return await asyncio.wait_for(asyncio.wrap_future(fut), timeout=limit)
     except asyncio.TimeoutError:
         raise TimeoutError(f"콴텍 계산 {limit}초 초과") from None
+
+
+# ─── 막힐 수 있는 동기 호출을 이벤트 루프 밖에서 (2026-11-12) ────────────────
+#
+# pykrx는 내부 requests 호출에 **타임아웃이 없다.** 이벤트 루프 위에서 직접 부르면
+# KRX가 응답을 안 줄 때 프로세스는 살아 있는데 봇 전체가 멈춘다 — 장중 손절
+# 모니터까지 같이 선다. 그래서 (1) 루프 밖에서 (2) 시간 제한을 두고 (3) 멈춘 호출
+# 위에 또 쌓지 않는다. 공용 to_thread 풀이 아니라 데몬 스레드를 쓰는 이유는
+# `_QUANT_INFLIGHT` 주석과 같다 — 멈춘 호출이 풀 워커를 하나씩 먹으면 결국 시세
+# 조회까지 막히고, 풀 워커는 종료 때 join되어 재시작도 붙잡는다.
+_OFF_LOOP_INFLIGHT: "dict[str, concurrent.futures.Future]" = {}
+BUSINESS_DAY_TIMEOUT = 20     # 초 — 첫 영업일 판정(pykrx 영업일 조회)
+PYKRX_PRICE_TIMEOUT = 15      # 초 — 장중 모니터의 pykrx 종가 폴백·교차확인
+
+
+class OffLoopBusy(RuntimeError):
+    """같은 종류의 앞선 호출이 아직 안 끝났다(멈춘 채일 수 있다)."""
+
+
+async def _run_off_loop(key: str, fn, *args, timeout: float, **kwargs):
+    """`fn`을 데몬 스레드에서 돌리고 `timeout`초만 기다린다.
+
+    같은 `key`의 앞선 호출이 안 끝났으면 새로 넣지 않고 `OffLoopBusy`를 올린다.
+    시간 초과는 `TimeoutError` — 스레드는 못 죽이지만 기다림은 끊는다.
+    호출자는 둘 다 **"모른다"**로 다뤄야 한다(값을 지어내지 않는다).
+    """
+    prev = _OFF_LOOP_INFLIGHT.get(key)
+    if prev is not None and not prev.done():
+        raise OffLoopBusy(f"{key}: 앞선 호출이 아직 끝나지 않았습니다")
+    fut = _start_quant_thread(fn, args, kwargs)
+    _OFF_LOOP_INFLIGHT[key] = fut
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(fut), timeout=timeout)
+    except asyncio.TimeoutError:
+        raise TimeoutError(f"{key}: {timeout}초 초과") from None
+
+
 # 월간 리밸런싱 승인 대기 (user_id → StockRecommendation list) v3.29
 # v3.59 — **디스크에도 저장한다.** 메모리에만 두면 재시작으로 사라지고,
 # 사용자가 버튼을 눌러도 "저장된 추천 종목이 없습니다"가 뜬다. 2026-07이 그렇게
 # 통째로 넘어갔다(푸시 07-05 → 다음 재시작 07-08 → 실행 0건).
-_PENDING_REBALANCE: dict[int, list] = {}
-_PENDING_REBALANCE_MONTH: dict[int, str] = {}  # user_id → month_key
+# 2026-11-12 — 콴텍뿐 아니라 키움·IPO 승인 대기도 같은 저장소에 둔다(아래 `_pending_*`).
+# 이 파일은 v3.59 형식(콴텍 한 건)이다. 이제 **쓰지 않고**, 배포 전에 나간 알림의
+# 버튼이 눌렸을 때만 읽는다.
 REBALANCE_PENDING_FILE = REBALANCE_FLAG_DIR / "quant_rebalance_pending.json"
+APPROVAL_PENDING_FILE = REBALANCE_FLAG_DIR / "approval_pending.json"
 # 키움봇 주간 스캔 승인 대기 (v3.29)
 KIUM_FLAG_FILE = REBALANCE_FLAG_DIR / "kium_weekly_last.json"
-_PENDING_KIUM: dict[int, list] = {}  # user_id → list[dict]
-_PENDING_KIUM_WEEK: dict[int, str] = {}  # user_id → week_key
 KIUM_SCAN_HOUR = 9
 KIUM_SCAN_MINUTE = 5  # 09:05 (launchd 09:00 기동 후)
 KIUM_CHECK_INTERVAL_SEC = 6 * 60 * 60  # 6h 주기 검사 (하루 4번)
 # v3.30 — IPO봇 주간 스캔 (매주 월요일 09:10 조회, A등급 이상만 알림)
 IPO_FLAG_FILE = REBALANCE_FLAG_DIR / "ipo_weekly_last.json"
-_PENDING_IPO: dict[int, list] = {}  # user_id → list[dict]
 IPO_SCAN_HOUR = 9
 IPO_SCAN_MINUTE = 10
 IPO_CHECK_INTERVAL_SEC = 6 * 60 * 60  # 6h 주기
@@ -1479,6 +1616,130 @@ IPO_MIN_GRADE = {"A++", "A+", "A"}  # 이 등급 이상만 paper 알림
 
 # 매일 09:30에 한 번 실행 — 첫 영업일이면 푸시. 멱등 플래그로 같은 달 중복 차단.
 REBALANCE_CHECK_INTERVAL_SEC = 24 * 60 * 60  # 24h
+
+
+# ─── 승인 대기 (콴텍 월간 · 키움 주간 · IPO 주간) ────────────────────────────
+#
+# 2026-11-12 전: 키움·IPO 대기는 메모리에만 있었다. 봇이 재시작되면 버튼이 "저장된
+# 스캔 결과가 없습니다"를 냈고, 주간 플래그는 이미 "보냄"이라 그 주는 조용히
+# 건너뛰어졌다. 또 버튼에 박힌 기간(week_key/month_key)을 저장된 대기의 기간과
+# **비교하지 않아**, 지난주 알림의 버튼이 이번 주 추천을 지난주 이름으로 실행했다.
+#
+# 지금: (종류, 사용자, 기간)으로 디스크에 둔다(`rebalance_pending` v2). 메모리 사본은
+# 추천 객체 원본을 들고 있으려는 것일 뿐이고, 없으면 디스크에서 되살린다.
+_PENDING_APPROVALS: dict = {}   # (종류, uid) → (기간, 추천 목록)
+
+
+def _pending_put(kind: str, uid: int, period: str, recs: list) -> None:
+    """승인 대기를 남긴다. 같은 (종류, 사용자)의 옛 기간은 이걸로 죽는다."""
+    import rebalance_pending as _rp
+
+    _PENDING_APPROVALS[(kind, int(uid))] = (str(period), list(recs))
+    if not _rp.save_approval(APPROVAL_PENDING_FILE, kind, uid, str(period), recs):
+        log.warning("승인 대기 디스크 저장 실패 — 재시작하면 %s %s 버튼이 죽습니다",
+                    kind, period)
+
+
+def _pending_take(kind: str, uid: int, period: str) -> "tuple[list, str | None]":
+    """버튼의 기간과 **같은** 승인 대기를 꺼낸다. 꺼내면 지워진다(연타해도 한 번).
+
+    (추천, 다른 기간)을 돌려준다. 기간이 다르면 추천은 비어 있고 두 번째 값이 지금
+    대기 중인 기간이다 — 그때는 아무것도 지우지 않는다.
+    """
+    import rebalance_pending as _rp
+
+    key, period = (kind, int(uid)), str(period)
+    held = _PENDING_APPROVALS.get(key)
+    if held is not None and held[0] != period:
+        return [], held[0]
+    if held is not None:
+        _PENDING_APPROVALS.pop(key, None)
+        recs = list(held[1])
+    else:
+        recs = _rp.load_approval(APPROVAL_PENDING_FILE, kind, uid, period)
+        if not recs and kind == "quant":
+            # v3.59 단일 파일 — 배포 전에 나간 알림의 버튼
+            recs = _rp.load_pending(REBALANCE_PENDING_FILE, uid, period)
+        if recs:
+            log.info("승인 대기 %d건을 디스크에서 복원 — %s user=%s period=%s",
+                     len(recs), kind, uid, period)
+    if held is None and not recs:
+        return [], _rp.pending_period(APPROVAL_PENDING_FILE, kind, uid)
+    _pending_drop(kind, uid, period)
+    return recs, None
+
+
+def _pending_drop(kind: str, uid: int, period: str) -> None:
+    """**그 사용자·그 기간의** 대기만 버린다. 예전 콴텍 "건너뜀"은 파일을 통째로 지웠다."""
+    import rebalance_pending as _rp
+
+    held = _PENDING_APPROVALS.get((kind, int(uid)))
+    if held is not None and held[0] == str(period):
+        _PENDING_APPROVALS.pop((kind, int(uid)), None)
+    _rp.clear_approval(APPROVAL_PENDING_FILE, kind, uid, str(period))
+    if kind == "quant":
+        _rp.clear_pending(REBALANCE_PENDING_FILE, uid, str(period))
+
+
+def _find_slot(slots: list, keyword: str) -> "dict | None":
+    """이름에 `keyword`가 든 슬롯(순수, 대소문자 무시). **없으면 None — 대신할 슬롯을 고르지 않는다.**
+
+    예전에는 못 찾으면 `slots[1]`·`slots[0]`·`slots[2]`로 물러났다. 슬롯 이름이
+    바뀌거나 조회가 일부만 돌아오면 다른 전략의 슬롯에 매매가 기록된다.
+    """
+    needle = str(keyword).lower()
+    return next((s for s in (slots or [])
+                 if needle in str(s.get("name", "")).lower()), None)
+
+
+async def _remove_buttons(query) -> None:
+    """알림의 버튼을 뗀다. 실패해도(오래된 메시지 등) 본 처리를 멈추지 않는다."""
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:  # noqa: BLE001
+        log.debug("버튼 제거 실패 — 계속 진행", exc_info=True)
+
+
+async def _claim_approval(update, cb, *, kind: str, slot_keyword: str,
+                          none_text: str, list_slots=None):
+    """승인 버튼의 앞 절반 — 대기 꺼내기 → 기간 대조 → 슬롯 찾기.
+
+    실행해도 되면 (추천, 슬롯)을, 아니면 None을 돌려준다(안내는 여기서 끝낸다).
+    슬롯을 못 찾으면 **대기를 되돌려 놓는다** — 슬롯을 고친 뒤 같은 버튼을 다시
+    누를 수 있어야 한다.
+    """
+    query = update.callback_query
+    recs, other = _pending_take(kind, cb.uid, cb.period)
+    if not recs:
+        await _remove_buttons(query)
+        if other:
+            log.warning("승인 버튼 기간 불일치 — %s user=%s 버튼=%s 대기=%s",
+                        kind, cb.uid, cb.period, other)
+            await query.message.reply_text(
+                f"이 버튼은 {cb.period} 알림의 것인데, 지금 승인 대기 중인 것은 {other}입니다.\n"
+                "기간이 다른 추천을 이 이름으로 실행하지 않습니다 — "
+                "최신 알림의 버튼을 눌러 주세요.")
+        else:
+            await query.message.reply_text(none_text)
+        return None
+    try:
+        slots = await asyncio.to_thread(list_slots or _list_runtime_paper_slots)
+    except Exception as e:
+        _pending_put(kind, cb.uid, cb.period, recs)
+        await query.message.reply_text(f"슬롯 조회 실패: {e}")
+        return None
+    slot = _find_slot(slots, slot_keyword)
+    if slot is None:
+        _pending_put(kind, cb.uid, cb.period, recs)
+        names = ", ".join(str(s.get("name", "?")) for s in slots) or "없음"
+        log.error("승인 중단 — '%s' 슬롯 없음 (현재: %s)", slot_keyword, names)
+        await query.message.reply_text(
+            f"'{slot_keyword}' 슬롯을 찾지 못해 실행하지 않았습니다 (현재 슬롯: {names}).\n"
+            "다른 전략의 슬롯에 대신 기록하지 않습니다 — 슬롯을 확인한 뒤 같은 버튼을 "
+            "다시 눌러 주세요.")
+        return None
+    await _remove_buttons(query)
+    return recs, slot
 
 # v3.31 — 장 중 실시간 손절 모니터링
 # v3.44 — 실행 지연 수정: 30분→5분 폴링, 네이버 실시간 시세(pykrx 폴백),
@@ -1496,11 +1757,9 @@ SIGNAL_OPEN_HOUR, SIGNAL_OPEN_MIN = 9, 0
 SIGNAL_CLOSE_HOUR, SIGNAL_CLOSE_MIN = 15, 30
 _SIGNAL_DEDUP_PATH = PATHS.private_state_file("signal_last.json")
 
-# v3.41 — 뉴스 다이제스트 (매일 정시)
-NEWS_CHECK_INTERVAL_SEC = 10 * 60  # 검사 주기(발송 아님). 실제 발송은 하루 1회(멱등)
-NEWS_DIGEST_HOUR, NEWS_DIGEST_MIN = 8, 0
-NEWS_DIGEST_UNTIL = "2026-06-11"  # 이 날짜까지만 발송(포함). None이면 무기한
-_NEWS_DIGEST_FLAG = PATHS.private_state_file("news_digest_last.json")
+# (v3.41의 `news_digest_job`·`NEWS_*` 상수는 2026-11-12에 지웠다 — v3.43에서 뉴스가
+#  자연어 예약작업(`action_dispatch_job`)으로 옮겨간 뒤 어디에도 등록되지 않은 채
+#  남아 있었다.)
 
 
 # ─── pykrx 현재가 헬퍼 (v3.30) ────────────────────────────────────────────────
@@ -1563,6 +1822,35 @@ def _get_realtime_price(ticker: str) -> float | None:
     return _get_naver_price(ticker) or _get_pykrx_price(ticker)
 
 
+async def _pykrx_price_guarded(ticker: str) -> float | None:
+    """pykrx 최신 종가를 **루프 밖에서, 시간 제한 안에** 얻는다. 멈추면 None.
+
+    장중 모니터 전용. 예전에는 급변 틱 교차확인(`confirm_price`의 2차 시세)이
+    이벤트 루프 위에서 pykrx를 직접 불렀고, 네이버 실패분 폴백은 스레드에서 돌았지만
+    시간 제한이 없었다 — KRX가 멈추면 모니터 잡이 영영 안 끝나 `max_instances=1`
+    때문에 다음 사이클이 전부 건너뛰어진다. 가격을 모르면 이번 사이클만 넘긴다.
+    """
+    try:
+        return await _run_off_loop(
+            "pykrx-price", _get_pykrx_price, ticker, timeout=PYKRX_PRICE_TIMEOUT)
+    except (TimeoutError, OffLoopBusy) as exc:
+        log.warning("pykrx 종가 조회 보류 %s — %s", ticker, exc)
+        return None
+
+
+async def _confirm_price_off_loop(raw_price, reference, ticker: str):
+    """`exit_rules.confirm_price`와 같은 판정. 2차 시세가 필요할 때만 루프 밖에서 받는다.
+
+    대부분의 틱은 직전가 대비 변동이 작아 2차 시세 없이 끝난다(네트워크 없음).
+    급변했을 때만 pykrx를 부르고, 못 받으면 의심 틱으로 보고 이번 사이클을 넘긴다.
+    """
+    first = exit_rules.confirm_price(raw_price, reference, None)
+    if first is not None or not raw_price or raw_price <= 0:
+        return first
+    second = await _pykrx_price_guarded(ticker)
+    return exit_rules.confirm_price(raw_price, reference, lambda: second)
+
+
 def _get_execution_price(ticker: str) -> float | None:
     """**신규 매수 체결가 전용 — 폴백 금지.** 네이버 실시간만 쓴다.
 
@@ -1583,6 +1871,19 @@ def _now_kst():
     return _dt.now(_KST) if _KST else _dt.now()
 
 
+def save_json_atomic(path, data, *, indent=None) -> None:
+    """상태 JSON을 임시 파일 → `os.replace`로 쓴다(권한 0600). 실패하면 OSError.
+
+    2026-11-12 전에는 상태 파일을 전부 `write_text`로 썼다. 쓰는 도중 프로세스가
+    죽으면(launchd 재시작·전원) 반쯤 쓴 파일이 남고, 읽는 쪽은 그것을 "파일 없음"과
+    구분하지 못해 **빈 상태로 다시 시작한다** — 주간 플래그가 비면 같은 주에 또
+    푸시하고, 트레일링 피크가 비면 익절 기준이 처음부터 다시 잡힌다.
+    """
+    import rebalance_pending as _rp
+
+    _rp.write_json_atomic(Path(path), data, indent=indent)
+
+
 def _load_intraday_state() -> dict:
     """{"peaks": {포지션키: 피크수익률}, "px": {티커: 직전 폴링가}}. 구형(피크만) 마이그레이션."""
     import json as _json
@@ -1601,11 +1902,8 @@ def _load_intraday_state() -> dict:
 
 
 def _save_intraday_state(state: dict) -> None:
-    import json as _json
-
     try:
-        _INTRADAY_PEAKS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _INTRADAY_PEAKS_PATH.write_text(_json.dumps(state), encoding="utf-8")
+        save_json_atomic(_INTRADAY_PEAKS_PATH, state)
     except Exception as e:
         log.warning(f"장중 모니터 상태 저장 실패: {e}")
 
@@ -1675,31 +1973,24 @@ async def _drain_pending_orders(ctx: ContextTypes.DEFAULT_TYPE, now) -> list[str
         except Exception:
             log.warning("대기 체결 태그 생성 실패", exc_info=True)
         try:
-            if _PRIVATE_PAPER_WRITE_EXECUTOR is None:
-                await asyncio.to_thread(
-                    _direct_paper_write,
-                    _pdb.record_buy, int(slot_id), r["ticker"], r.get("name") or r["ticker"],
-                    int(r["qty"]), float(r["price"]), notes,
-                )
-            else:
-                await _execute_private_paper_write(
-                    caller="telegram-pending",
-                    action="buy",
-                    slot_id=int(slot_id),
-                    actor_id="pending-queue",
-                    # 주문 자체로 식별한다(사이클 시각·순번이 아니라). 체결 뒤 큐를 비우기
-                    # 전에 재시작되면 다음 사이클이 같은 주문을 다시 넣는데, 그때 같은
-                    # 식별자여야 private API가 중복으로 보고 재생한다(2026-10-28 리뷰).
-                    source_event_id="|".join(map(str, po.order_key(o))),
-                    item_key="pending-order",
-                    ticker=r["ticker"],
-                    name=r.get("name"),
-                    quantity=int(r["qty"]),
-                    price=float(r["price"]),
-                    notes=notes,
-                    user_approved=True,      # 장외 배치 승인 시 이미 사람이 승인했다
-                    policy_approved=False,
-                )
+            await _paper_buy(
+                _pdb.record_buy,
+                caller="telegram-pending",
+                slot_id=int(slot_id),
+                actor_id="pending-queue",
+                # 주문 자체로 식별한다(사이클 시각·순번이 아니라). 체결 뒤 큐를 비우기
+                # 전에 재시작되면 다음 사이클이 같은 주문을 다시 넣는데, 그때 같은
+                # 식별자여야 private API가 중복으로 보고 재생한다(2026-10-28 리뷰).
+                source_event_id="|".join(map(str, po.order_key(o))),
+                item_key="pending-order",
+                ticker=r["ticker"],
+                name=r.get("name"),
+                quantity=int(r["qty"]),
+                price=float(r["price"]),
+                notes=notes,
+                user_approved=True,      # 장외 배치 승인 시 이미 사람이 승인했다
+                policy_approved=False,
+            )
         except Exception as exc:  # noqa: BLE001
             r["verdict"] = "cancel"
             r["reason"] = f"체결 실패: {exc}"
@@ -1719,9 +2010,9 @@ def _equity_weight_now() -> tuple[float, str]:
     낸다. **v3.59 전에는 이 값을 매수 경로 어디에서도 읽지 않았다** — 출력
     문구에만 쓰였다. 여기서 실제 예산으로 옮긴다.
 
-    지수 시계열이 없으면 함수가 `reason='데이터 부족'`과 함께 기본값 0.70을
-    돌려준다. **그 사실을 삼키지 않고 근거 문구에 남긴다** — '판단해서 70%'와
-    '몰라서 70%'는 다르다.
+    지수 시계열이 없으면 함수가 `reason='데이터 부족 …'`과 함께 **보수 기본값
+    0.50**을 돌려준다(`slot_budget.UNKNOWN_EQUITY_WEIGHT`). 예전에는 몰라도 0.70 —
+    200일선 위일 때와 같은 값이었다. 모르면 덜 사는 쪽으로 기운다.
 
     v3.64에서 VKOSPI 항까지 여기로 들어온다. 임계값은 교과서 값이 아니라 407일
     분포에서 잰 값이다(`kium_bot.VKOSPI_HIGH/LOW`). VKOSPI를 못 읽거나 캐시가
@@ -1743,7 +2034,7 @@ def _equity_weight_now() -> tuple[float, str]:
         rec = _kb.compute_weight_recommendation(
             kospi_close=closes if len(closes) >= 200 else None,
             vkospi=vk)
-        w = float(rec.get("equity_weight") or _sb.DEFAULT_EQUITY_WEIGHT)
+        w = float(rec.get("equity_weight") or _sb.UNKNOWN_EQUITY_WEIGHT)
         why = str(rec.get("reason") or "")
         if closes and as_of:
             why = f"{why} · 지수 {as_of} 기준 {len(closes)}일"
@@ -1751,8 +2042,8 @@ def _equity_weight_now() -> tuple[float, str]:
             why = f"{why} · VKOSPI 미반영({vk_as_of or '캐시 없음'})"
         return w, why
     except Exception:
-        log.warning("주식 비중 권고 조회 실패 — 기본값 사용", exc_info=True)
-        return _sb.DEFAULT_EQUITY_WEIGHT, "권고 조회 실패"
+        log.warning("주식 비중 권고 조회 실패 — 보수 기본값 사용", exc_info=True)
+        return _sb.UNKNOWN_EQUITY_WEIGHT, "권고 조회 실패 → 보수 기본값(50%)"
 
 
 def _equity_budget(cash, positions, new_names, *, source: str = "") -> tuple[float, dict]:
@@ -1918,20 +2209,13 @@ async def equity_drift_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     try:
-        EQUITY_DRIFT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        EQUITY_DRIFT_STATE_FILE.write_text(
-            _json.dumps({"key": key, "at": now.isoformat(timespec="seconds")},
-                        ensure_ascii=False), encoding="utf-8")
+        save_json_atomic(EQUITY_DRIFT_STATE_FILE,
+                         {"key": key, "at": now.isoformat(timespec="seconds")})
     except OSError as e:
         log.warning("목표 비중 상태 저장 실패 — 다음에 또 알릴 수 있다: %s", e)
 
     text = _ed.format_report(results, weight, why)
-    for uid in ALLOWED_IDS:
-        try:
-            await ctx.bot.send_message(chat_id=int(uid), text=text,
-                                       parse_mode="Markdown")
-        except Exception:
-            log.warning("목표 비중 알림 발송 실패 user=%s", uid, exc_info=True)
+    await _broadcast(ctx, text, what="목표 비중 알림", parse_mode="Markdown")
 
 
 def _equity_block_line(budget: dict) -> str:
@@ -1965,14 +2249,11 @@ def _equity_block_line(budget: dict) -> str:
             f"(기존 보유는 그대로 둡니다)")
 
 
+@_authorized_cmd("/mode")
 async def cmd_mode_report(update, ctx) -> None:
     """`/mode` — mode 판정 기록과 재질문으로 드러난 오분류."""
     import mode_log as _ml
 
-    if not is_authorized(update):
-        deny_log(update, "/mode")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
     rows = await asyncio.to_thread(_ml.load, MODE_LOG_FILE)
     labeled = await asyncio.to_thread(_ml.label_reasks, rows)
     await update.message.reply_text(_ml.format_report(labeled))
@@ -1985,15 +2266,12 @@ async def cmd_mode_report(update, ctx) -> None:
 # 값은 애초에 목록에 없다(`param_registry` 상단 참조).
 
 
+@_authorized_cmd("/파라미터")
 async def cmd_params(update, ctx) -> None:
     """`/파라미터` — 지금 값과 실측 발동률. `/파라미터 <키> <값>` — 변경 제안."""
     import param_registry as _pr
     import param_store as _ps
 
-    if not is_authorized(update):
-        deny_log(update, "/파라미터")
-        await update.message.reply_text("접근 권한이 없습니다.")
-        return
     args = list(ctx.args or [])
 
     if not args:
@@ -2070,16 +2348,14 @@ async def cmd_params(update, ctx) -> None:
     await update.message.reply_text(NEWLINE.join(lines), reply_markup=markup)
 
 
+@_authorized_cb("param")
 async def handle_param_callback(update, ctx) -> None:
     """승인/취소. **승인해도 검증을 다시 통과해야 반영된다.**"""
     import param_registry as _pr
     import param_store as _ps
 
     query = update.callback_query
-    await query.answer()
     uid = query.from_user.id
-    if ALLOWED_IDS and uid not in ALLOWED_IDS:
-        return
     parts = (query.data or "").split(":")
     await query.edit_message_reply_markup(reply_markup=None)
     if len(parts) < 2 or parts[1] == "cancel":
@@ -2217,11 +2493,9 @@ async def emergency_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     # '정상'을 써버리면 다음 턴의 transition이 이미 해제된 걸로 알게 된다.
     level_to_save = previous_level if kind == "hold" else assessment["level"]
     try:
-        EMERGENCY_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        EMERGENCY_STATE_FILE.write_text(
-            _json.dumps({"level": level_to_save, "key": key,
-                         "at": now.isoformat(timespec="seconds")},
-                        ensure_ascii=False), encoding="utf-8")
+        save_json_atomic(EMERGENCY_STATE_FILE,
+                         {"level": level_to_save, "key": key,
+                          "at": now.isoformat(timespec="seconds")})
     except OSError:
         log.warning("긴급 상태 저장 실패 — 같은 알림이 또 갈 수 있다", exc_info=True)
 
@@ -2234,11 +2508,7 @@ async def emergency_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     text = _er.format_alert(assessment, kind=kind, previous=previous_level)
     log.warning("긴급 상태 %s: %s", kind, key)
-    for uid in ALLOWED_IDS:
-        try:
-            await ctx.bot.send_message(chat_id=int(uid), text=text)
-        except Exception:
-            log.warning("긴급 알림 발송 실패 user=%s", uid, exc_info=True)
+    await _broadcast(ctx, text, what="긴급 알림")
 
 
 # v3.64 — VKOSPI 임계값 분기 재측정 (승인형)
@@ -2357,24 +2627,17 @@ async def _vkospi_review_locked(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 callback_data=f"vkospi_th:apply:{sug['high']}:{sug['low']}"),
             InlineKeyboardButton("유지", callback_data="vkospi_th:keep"),
         ]])
-    for uid in ALLOWED_IDS:
-        try:
-            await ctx.bot.send_message(chat_id=int(uid), text=text,
-                                       reply_markup=markup)
-        except Exception:
-            log.warning("VKOSPI 임계값 알림 발송 실패 user=%s", uid, exc_info=True)
+    await _broadcast(ctx, text, what="VKOSPI 임계값 알림", reply_markup=markup)
 
 
+@_authorized_cb("vkospi_th")
 async def handle_vkospi_threshold_callback(update, ctx) -> None:
     """승인/유지 버튼. **승인해도 검증을 다시 통과해야 반영된다.**
 
     사람이 누른 버튼은 근거가 아니다 — 죽은 가지를 만드는 값이면 거부한다.
     """
     query = update.callback_query
-    await query.answer()
     uid = query.from_user.id
-    if ALLOWED_IDS and uid not in ALLOWED_IDS:
-        return
     parts = (query.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     await query.edit_message_reply_markup(reply_markup=None)
@@ -2516,12 +2779,7 @@ async def ipo_settle_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text = (f"🏁 *IPO 상장 결과* (전략 {strategy})\n\n" + "\n".join(lines)
             + "\n\n_배정수량과 무관한 공모가 대비 수익률입니다._")
-    for uid in ALLOWED_IDS:
-        try:
-            await ctx.bot.send_message(chat_id=int(uid), text=text,
-                                       parse_mode="Markdown")
-        except Exception:
-            log.warning("IPO 정산 알림 실패 user=%s", uid, exc_info=True)
+    await _broadcast(ctx, text, what="IPO 정산 알림", parse_mode="Markdown")
 
 
 def _load_ohlcv_payload(ticker: str) -> dict:
@@ -2660,44 +2918,30 @@ async def idle_cash_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     notes = f"[AUTO] 유휴자본 {plan['action']} — {plan['reason']}"
     try:
-        if _PRIVATE_PAPER_WRITE_EXECUTOR is None:
-            fn = _pdb.record_buy if plan["action"] == "buy" else _pdb.record_sell
-            args = ((int(slot["id"]), idle_cash.PARK_TICKER, idle_cash.PARK_NAME,
-                     plan["qty"], float(exec_price))
-                    if plan["action"] == "buy"
-                    else (int(slot["id"]), idle_cash.PARK_TICKER,
-                          plan["qty"], float(exec_price)))
-            await asyncio.to_thread(_direct_paper_write, fn, *args, notes=notes)
-        else:
-            await _execute_private_paper_write(
-                caller="telegram-idle-cash",
-                action=plan["action"],
-                slot_id=int(slot["id"]),
-                # 식별자가 빠져 있어 이 경로는 호출되면 TypeError로 죽었다(2026-10-28)
-                actor_id="idle-cash-policy",
-                source_event_id=now.strftime("%Y%m%dT%H%M"),
-                item_key=f"park-{plan['action']}",
-                ticker=idle_cash.PARK_TICKER,
-                name=idle_cash.PARK_NAME,
-                quantity=plan["qty"],
-                price=float(exec_price),
-                notes=notes,
-                user_approved=False,
-                policy_approved=True,
-            )
+        await _paper_write(
+            _pdb.record_buy if plan["action"] == "buy" else _pdb.record_sell,
+            caller="telegram-idle-cash",
+            action=plan["action"],
+            slot_id=int(slot["id"]),
+            # 식별자가 빠져 있어 이 경로는 호출되면 TypeError로 죽었다(2026-10-28)
+            actor_id="idle-cash-policy",
+            source_event_id=now.strftime("%Y%m%dT%H%M"),
+            item_key=f"park-{plan['action']}",
+            ticker=idle_cash.PARK_TICKER,
+            name=idle_cash.PARK_NAME,
+            quantity=plan["qty"],
+            price=float(exec_price),
+            notes=notes,
+            user_approved=False,
+            policy_approved=True,
+        )
     except Exception:
         log.warning("유휴 자본 실행 실패", exc_info=True)
         return
 
     text = idle_cash.format_plan(plan, slot=IDLE_CASH_SLOT)
     log.info("유휴 자본: %s @ %s원", text, f"{exec_price:,.0f}")
-    for uid in ALLOWED_IDS:
-        try:
-            await ctx.bot.send_message(
-                chat_id=int(uid),
-                text=f"💤 {text}\n체결가 {exec_price:,.0f}원")
-        except Exception:
-            pass
+    await _broadcast(ctx, f"💤 {text}\n체결가 {exec_price:,.0f}원", what="유휴 자본 알림")
 
 
 async def intraday_monitor_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2729,12 +2973,8 @@ async def intraday_monitor_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     positions = await asyncio.to_thread(_list_runtime_paper_positions)
     if not positions:
         if pending_alerts:
-            for uid in ALLOWED_IDS:
-                try:
-                    await ctx.bot.send_message(chat_id=uid, text="\n\n".join(pending_alerts),
-                                               parse_mode="Markdown")
-                except Exception as e:
-                    log.warning(f"대기 주문 알림 실패 (uid={uid}): {e}")
+            await _broadcast(ctx, "\n\n".join(pending_alerts), what="대기 주문 알림",
+                             parse_mode="Markdown")
         return
 
     log.info(
@@ -2756,8 +2996,8 @@ async def intraday_monitor_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     n_naver_ok = sum(1 for x in naver_prices if x)
     raw_prices = list(naver_prices)
     for i, (p, nv) in enumerate(zip(valid, naver_prices)):
-        if not nv:  # 네이버 실패분만 pykrx 폴백
-            raw_prices[i] = await asyncio.to_thread(_get_pykrx_price, p["ticker"])
+        if not nv:  # 네이버 실패분만 pykrx 폴백 (시간 제한 — 멈추면 이번 사이클은 모름)
+            raw_prices[i] = await _pykrx_price_guarded(p["ticker"])
 
     streak, warn = exit_rules.naver_health(
         n_naver_ok, len(valid), int(state.get("naver_streak") or 0)
@@ -2787,9 +3027,8 @@ async def intraday_monitor_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         name = pos.get("name") or ticker
 
         # v3.45 — 오호가 방어: 직전 폴링가 대비 급변 시 pykrx 교차확인
-        cur_price = exit_rules.confirm_price(
-            raw_price, last_px.get(ticker), lambda t=ticker: _get_pykrx_price(t)
-        )
+        cur_price = await _confirm_price_off_loop(
+            raw_price, last_px.get(ticker), ticker)
         if cur_price is None:
             if raw_price:
                 log.warning(
@@ -2817,30 +3056,20 @@ async def intraday_monitor_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         emoji = "🚨" if action == "손절" else "🎯"
         try:
             notes = f"{action} 자동청산[{reason}] ({pnl_pct*100:.1f}%)"
-            if _PRIVATE_PAPER_WRITE_EXECUTOR is None:
-                _direct_paper_write(
-                    _pdb.record_sell,
-                    slot_id,
-                    ticker,
-                    qty,
-                    cur_price,
-                    notes=notes,
-                )
-            else:
-                await _execute_private_paper_write(
-                    caller="telegram-intraday",
-                    action="sell",
-                    slot_id=slot_id,
-                    actor_id="intraday-policy",
-                    source_event_id=cycle_id,
-                    item_key=f"position-{position_index}",
-                    ticker=ticker,
-                    quantity=qty,
-                    price=cur_price,
-                    notes=notes,
-                    user_approved=False,
-                    policy_approved=True,
-                )
+            await _paper_sell(
+                _pdb.record_sell,
+                caller="telegram-intraday",
+                slot_id=slot_id,
+                actor_id="intraday-policy",
+                source_event_id=cycle_id,
+                item_key=f"position-{position_index}",
+                ticker=ticker,
+                quantity=qty,
+                price=cur_price,
+                notes=notes,
+                user_approved=False,
+                policy_approved=True,
+            )
             log.info(
                 f"{emoji} {action}청산[{reason}] {ticker} [{slot_name}] "
                 f"{pnl_pct*100:.1f}% @ {cur_price:,.0f}원"
@@ -2877,16 +3106,9 @@ async def intraday_monitor_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
     if alerts:
-        msg = "\n\n".join(alerts)
-        for uid in ALLOWED_IDS:
-            try:
-                await ctx.bot.send_message(
-                    chat_id=uid,
-                    text=msg,
-                    parse_mode="Markdown",
-                )
-            except Exception as e:
-                log.warning(f"모니터 알림 실패 (uid={uid}): {e}")
+        # 손절·익절 알림은 종목명이 그대로 들어간다 — 서식이 거절돼도 평문으로 간다.
+        await _broadcast(ctx, "\n\n".join(alerts), what="모니터 알림",
+                         parse_mode="Markdown")
 
 
 async def technical_signal_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2928,24 +3150,25 @@ async def technical_signal_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not msg:
         return
     log.info(f"📡 기술적 신호 {len(fresh)}건 푸시 ({now.strftime('%H:%M')})")
-    for uid in ALLOWED_IDS:
-        try:
-            await ctx.bot.send_message(chat_id=uid, text=msg, parse_mode="Markdown")
-        except Exception as e:
-            log.warning(f"신호 알림 실패 (uid={uid}): {e}")
+    await _broadcast(ctx, msg, what="신호 알림", parse_mode="Markdown")
 
 
 # ─── v3.43 봇작업 예약(action_schedule) 실행 인프라 ────
 
 
-def _run_action(action: str) -> str:
-    """예약 액션 키 → 실제 봇 실행 결과 메시지."""
+def _run_action(action: str, *, seen_sink=None) -> str:
+    """예약 액션 키 → 실제 봇 실행 결과 메시지.
+
+    `seen_sink`는 뉴스 계열의 "본 기사" 기록을 호출자에게 미룬다 — 전송이 성공한
+    뒤에 확정하려는 것이다(`action_dispatch_job`).
+    """
     if action == "news":
-        return news_run()[0] or "신규 기사 없음"
+        return news_run(seen_sink=seen_sink)[0] or "신규 기사 없음"
     if action == "hana_news":  # v3.47 키워드 뉴스(하나은행 3건)
         from news_bot import run_keyword
 
-        return run_keyword("하나은행", 3)[0] or "신규 하나은행 기사 없음"
+        return (run_keyword("하나은행", 3, seen_sink=seen_sink)[0]
+                or "신규 하나은행 기사 없음")
     if action == "signal":
         return signal_bot.run()[0] or "현재 actionable 신호 없음"
     if action == "ipo":
@@ -2969,14 +3192,45 @@ def _run_action(action: str) -> str:
 
 
 # 코드에 등록된 시스템 고정 작업(JobQueue) — 목록에 함께 표시(읽기 전용)
-_BUILTIN_JOBS = [
-    "주간 스캔(키움 모멘텀) · 매주 월 09:05",
-    "주간 스캔(IPO 매력지수) · 매주 월 09:10",
-    "월간 콴텍 리밸런싱 추천 · 매월 첫 영업일 09:30",
-    "장중 손절·익절 모니터(paper) · 평일 09:05~15:30 30분",
-    "장중 기술적 신호(1시간봉) · 평일 09:00~15:30 1시간",
-    "일정 리마인더 알림 · 60초 검사",
-]
+#
+# **`_register_jobs`가 등록하는 잡과 1:1이다**(잡 이름 → 한 줄 설명). 예전 목록은 손으로
+# 적은 6줄이었는데 장중 모니터가 "30분"(실제 5분)으로 남아 있었고 뒤에 생긴 잡 7개가
+# 빠져 있었다. 이제 등록과 설명이 어긋나면 테스트가 잡는다
+# (`test_tg_jobs.py::test_every_registered_job_is_described_to_the_user`).
+_JOB_DESCRIPTIONS = {
+    "schedule_notifier":
+        f"일정 리마인더 알림 · {NOTIFY_INTERVAL_SEC}초 검사",
+    "quant_rebalance":
+        f"월간 콴텍 리밸런싱 추천 · 매월 첫 영업일 {REBALANCE_HOUR:02d}:{REBALANCE_MINUTE:02d}"
+        " (하루 1회 검사)",
+    "kium_weekly_scan":
+        f"주간 스캔(키움 모멘텀) · 매주 월 {KIUM_SCAN_HOUR:02d}:{KIUM_SCAN_MINUTE:02d}",
+    "ipo_weekly_scan":
+        f"주간 스캔(IPO 매력지수) · 매주 월 {IPO_SCAN_HOUR:02d}:{IPO_SCAN_MINUTE:02d}",
+    "intraday_monitor":
+        "장중 손절·익절 모니터(paper) · 평일 09:05~15:30 "
+        f"{INTRADAY_MONITOR_INTERVAL_SEC // 60}분",
+    "indicator_log":
+        f"대리 지표 시계열 적재 · 평일 {INDICATOR_LOG_HOUR}시 이후 하루 1회",
+    "ipo_settle":
+        f"IPO 상장 결과 정산 · {IPO_SETTLE_INTERVAL_SEC // 3600}시간마다 검사",
+    "equity_drift":
+        f"목표 주식 비중 점검({'·'.join(EQUITY_DRIFT_SLOTS)}) · "
+        f"{EQUITY_DRIFT_INTERVAL_SEC // 3600}시간마다, 상태가 바뀔 때만 알림",
+    "idle_cash":
+        "IPO 슬롯 유휴 자본 파킹 · 평일 09:30~15:00 "
+        f"{IDLE_CASH_INTERVAL_SEC // 3600}시간마다",
+    "technical_signal":
+        "장중 기술적 신호(1시간봉) · 평일 09:00~15:30 "
+        f"{SIGNAL_CHECK_INTERVAL_SEC // 3600}시간",
+    "emergency_response":
+        f"시장 급락 긴급 대응 · {EMERGENCY_INTERVAL_SEC // 60}분마다, 상태가 바뀔 때만 알림",
+    "vkospi_threshold_review":
+        "VKOSPI 임계값 재측정 · 하루 1회 검사(분기마다 재측정, 승인형)",
+    "action_dispatch":
+        "자연어 예약작업 실행 · 60초 검사",
+}
+_BUILTIN_JOBS = list(_JOB_DESCRIPTIONS.values())
 
 
 def _full_automation_list() -> str:
@@ -3033,65 +3287,134 @@ def _seed_default_schedules() -> None:
         log.warning(f"기본 스케줄 시드 실패: {e}")
 
 
+# 실행은 됐는데 전송이 전부 실패한 예약작업의 결과물. {(작업 id, 날짜): 항목}
+# 재시도 때 봇을 다시 돌리지 않으려고 든다 — 뉴스는 수집+LLM 요약이라 1분마다 다시
+# 만들면 비싸고, 그 사이 기사 구성이 바뀌면 "본 기사" 기록과도 어긋난다.
+_DISPATCH_UNSENT: dict = {}
+DISPATCH_RETRY_BASE_SEC = 60
+DISPATCH_RETRY_MAX_SEC = 15 * 60
+
+
+def _dispatch_retry_delay(attempts: int) -> float:
+    """전송 실패 뒤 다음 시도까지 기다릴 시간(순수). 1분 → 2분 → 4분 … 최대 15분."""
+    return float(min(DISPATCH_RETRY_BASE_SEC * (2 ** max(0, attempts - 1)),
+                     DISPATCH_RETRY_MAX_SEC))
+
+
 async def action_dispatch_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """60초마다 호출 — 지금 시각에 발화할 예약작업을 실행·전송(멱등)."""
+    """60초마다 호출 — 지금 시각에 발화할 예약작업을 실행·전송(멱등).
+
+    **보낸 뒤에 "보냄"으로 표시한다(2026-11-12).** 예전 순서는 실행 → `mark_fired`
+    → 전송이었고, 전송은 분할 없이 `parse_mode="Markdown"`이었다. 뉴스 제목에 짝 안
+    맞는 `_`·`*`가 하나만 있어도(또는 4096자를 넘겨도) 텔레그램이 통째로 거절했고,
+    경고 로그 한 줄만 남은 채 그날 작업은 "실행됨", 기사는 "이미 본 기사"가 됐다.
+
+    지금은 `tg_send`가 나눠 보내고 서식이 거절되면 평문으로 다시 보낸다. 그래도
+    아무에게도 도착하지 않으면 **표시하지 않고 둔다** — `is_due`의 따라잡기 창
+    (지정 시각 뒤 180분) 안에서 다음 틱이 다시 보낸다. 결과물은 들고 있다가 재전송만
+    하고, 간격은 점점 벌린다.
+    """
     from datetime import datetime as _dt
 
     now = _dt.now()
+    today = now.strftime("%Y-%m-%d")
     try:
         due = _asch.due_now(now)
     except Exception as e:
         log.warning(f"예약 조회 실패: {e}")
         return
+    for stale in [k for k in _DISPATCH_UNSENT if k[1] != today]:
+        _DISPATCH_UNSENT.pop(stale, None)      # 어제 못 보낸 것은 오늘 다시 만들지 않는다
     for sched in due:
-        try:
-            msg = await asyncio.to_thread(_run_action, sched.action)
-        except Exception as e:
-            log.warning(f"예약작업 #{sched.id} 실행 실패: {e}")
-            _asch.mark_fired(sched.id, now)
-            continue
-        _asch.mark_fired(sched.id, now)
-        if not msg:
-            continue
-        log.info(f"⏰ 예약작업 #{sched.id} {sched.action} 발송")
-        for uid in ALLOWED_IDS:
+        key = (sched.id, today)
+        held = _DISPATCH_UNSENT.get(key)
+        if held is None:
+            seen_batches: list = []
             try:
-                await ctx.bot.send_message(
-                    chat_id=uid,
-                    text=msg,
-                    parse_mode="Markdown",
-                    disable_web_page_preview=True,
-                )
+                msg = await asyncio.to_thread(
+                    _run_action, sched.action, seen_sink=seen_batches.append)
             except Exception as e:
-                log.warning(f"예약 발송 실패 (uid={uid}): {e}")
+                # 실행 자체가 실패한 것은 다시 돌리지 않는다(기존 동작) — 같은 오류로
+                # 따라잡기 창 내내 1분마다 봇을 돌리게 된다.
+                log.warning(f"예약작업 #{sched.id} 실행 실패: {e}")
+                _asch.mark_fired(sched.id, now)
+                continue
+            if not msg:
+                _asch.mark_fired(sched.id, now)
+                continue
+            held = {"msg": msg, "seen": seen_batches, "attempts": 0, "next_try": 0.0}
+        elif time.monotonic() < held["next_try"]:
+            continue
+
+        result = await _broadcast(
+            ctx, held["msg"], what=f"예약작업 #{sched.id}",
+            parse_mode="Markdown", disable_web_page_preview=True)
+        if not result.delivered:
+            held["attempts"] += 1
+            held["next_try"] = time.monotonic() + _dispatch_retry_delay(held["attempts"])
+            _DISPATCH_UNSENT[key] = held
+            log.warning(
+                "예약작업 #%s %s 전송 실패(%d번째) — 보냄으로 표시하지 않고 다시 시도합니다",
+                sched.id, sched.action, held["attempts"])
+            continue
+
+        _DISPATCH_UNSENT.pop(key, None)
+        if held["seen"]:
+            import news_bot as _news
+
+            for links in held["seen"]:
+                await asyncio.to_thread(_news.record_seen, links)
+        _asch.mark_fired(sched.id, now)
+        log.info(
+            f"⏰ 예약작업 #{sched.id} {sched.action} 발송 "
+            f"(수신 {result.ok}명, 실패 {result.failed}명"
+            + (f", 평문 재발송 {result.plain_fallbacks}조각" if result.plain_fallbacks else "")
+            + ")")
 
 
-async def news_digest_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """run_daily가 매일 08:00(KST) 정확히 1회 호출 → IT/AI 뉴스 다이제스트 푸시."""
-    from datetime import datetime as _dt
+# 밀린 반복 일정 따라잡기 — 기동 직후 첫 스캔에서 한 번, 그 뒤로는 이 간격으로.
+RECURRING_CATCHUP_INTERVAL_SEC = 10 * 60
+_RECURRING_CATCHUP_AT: "float | None" = None    # time.monotonic(). None = 아직 안 돌았다
 
-    today = _dt.now().strftime("%Y-%m-%d")
-    if NEWS_DIGEST_UNTIL and today > NEWS_DIGEST_UNTIL:
-        return  # 종료일 경과 — 발송 중단
-    # run_daily가 하루 1회만 호출하므로 폴링·플래그 불필요.
+
+async def _catch_up_recurring_events(ctx, *, force: bool = False) -> list[dict]:
+    """꺼져 있던 동안 지나간 반복 일정을 다음 회차로 넘기고, 넘겼다고 알린다.
+
+    2026-11-12 전에는 12시간 넘게 꺼져 있으면 반복 일정이 과거에 박혀 영영 안 울렸다
+    (`schedule_bot.catch_up_recurring` 주석). 조용히 넘기지는 않는다 — 건너뛴 회차가
+    있다는 것을 일정 주인에게 한 번 말한다.
+    """
+    global _RECURRING_CATCHUP_AT
+    now_mono = time.monotonic()
+    if (not force and _RECURRING_CATCHUP_AT is not None
+            and now_mono - _RECURRING_CATCHUP_AT < RECURRING_CATCHUP_INTERVAL_SEC):
+        return []
+    _RECURRING_CATCHUP_AT = now_mono
     try:
-        msg, arts = await asyncio.to_thread(news_run)
-    except Exception as e:
-        log.warning(f"뉴스 다이제스트 실패: {e}")
-        return
-    if not msg:
-        return
-    log.info(f"📰 뉴스 다이제스트 푸시 ({len(arts)}건)")
-    for uid in ALLOWED_IDS:
+        from schedule_bot import catch_up_recurring, fmt_when
+
+        moved = await asyncio.to_thread(catch_up_recurring)
+    except Exception:
+        log.warning("밀린 반복 일정 따라잡기 실패", exc_info=True)
+        return []
+    by_chat: dict = {}
+    for item in moved:
+        if item.get("chat_id"):
+            by_chat.setdefault(str(item["chat_id"]), []).append(item)
+    for cid, items in by_chat.items():
+        lines = ["⏭ 봇이 꺼져 있던 동안 지나간 반복 일정을 다음 회차로 넘겼습니다."]
+        for item in items:
+            lines.append(
+                f"📌 #{item['id']} {item['title']}\n"
+                f"   {fmt_when(item['from'])} → {fmt_when(item['to'])}"
+                + (" (지금 늦은 알림이 갑니다)" if item["late"] else ""))
         try:
-            await ctx.bot.send_message(
-                chat_id=uid,
-                text=msg,
-                parse_mode="Markdown",
-                disable_web_page_preview=True,
-            )
-        except Exception as e:
-            log.warning(f"뉴스 알림 실패 (uid={uid}): {e}")
+            chat = int(cid)
+        except ValueError:
+            continue
+        await _tg.send_text(ctx.bot, chat, "\n".join(lines),
+                            what="반복 일정 따라잡기", logger=log)
+    return moved
 
 
 async def notify_due_events(ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3101,6 +3424,8 @@ async def notify_due_events(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id로 push. 각 알림 후 멱등 플래그 설정. 반복 일정은 메인 발송 후
     when_at을 다음 발화 시각으로 자동 갱신.
     """
+    # 스캔보다 먼저 — 방금 당긴 회차가 grace 안이면 이번 스캔에서 바로 알림이 간다.
+    await _catch_up_recurring_events(ctx)
     try:
         from schedule_bot import (
             due_for_notification,
@@ -3225,6 +3550,53 @@ def is_first_business_day(today: _DT) -> bool:
         return today.day <= 7 and today.weekday() < 5
 
 
+def first_business_day_status(today: _DT, calendar) -> "tuple[bool, bool] | None":
+    """캐시된 거래일 달력만으로 (오늘이 첫 영업일인가, 첫 영업일이 지났는가). 순수.
+
+    달력에 **이번 달 거래일이 하나도 없으면 None**(모른다). 달력은 장 마감 뒤에
+    갱신되므로 첫 영업일 당일 아침에는 아직 이번 달이 비어 있다 — 그때만 KRX에 묻는다.
+    """
+    month = today.strftime("%Y%m")
+    days = sorted(
+        d for d in (str(x).replace("-", "")[:8] for x in (calendar or []))
+        if d.startswith(month))
+    if not days:
+        return None
+    today_str = today.strftime("%Y%m%d")
+    return days[0] == today_str, today_str > days[0]
+
+
+def _business_day_state_pykrx(today: _DT) -> tuple[bool, bool]:
+    return is_first_business_day(today), _first_business_day_passed(today)
+
+
+async def _first_business_day_state(today: _DT) -> "tuple[bool, bool] | None":
+    """(오늘이 첫 영업일인가, 첫 영업일이 지났는가). **모르면 None.**
+
+    2026-11-12 전에는 월간 리밸런싱 잡이 pykrx 영업일 조회(타임아웃 없는 HTTP)를
+    이벤트 루프 위에서 직접 불렀다. KRX가 멈추면 봇 전체가 같이 멈춘다.
+    지금은 캐시 달력을 먼저 보고, 달력이 모를 때만 루프 밖에서 시간 제한을 두고 묻는다.
+    시간 초과는 근사값으로 메우지 않는다 — 이번 검사를 건너뛰고 다음 검사에서 다시 본다.
+    """
+    try:
+        import price_sanity as _ps
+
+        calendar = await asyncio.to_thread(_ps.trading_calendar)
+    except Exception:  # noqa: BLE001 — 달력은 지름길일 뿐이다
+        log.warning("거래일 달력 조회 실패 — KRX에 직접 묻는다", exc_info=True)
+        calendar = []
+    state = first_business_day_status(today, calendar)
+    if state is not None:
+        return state
+    try:
+        return await _run_off_loop(
+            "krx-business-day", _business_day_state_pykrx, today,
+            timeout=BUSINESS_DAY_TIMEOUT)
+    except (TimeoutError, OffLoopBusy) as exc:
+        log.warning("첫 영업일 판정 보류 — %s", exc)
+        return None
+
+
 def _load_rebalance_flag() -> dict:
     """{"YYYY-MM": {"pushed": [], "executed": [], "pushes": {}}} 영속화.
 
@@ -3245,12 +3617,7 @@ def _load_rebalance_flag() -> dict:
 
 def _save_rebalance_flag(data: dict) -> None:
     try:
-        REBALANCE_FLAG_DIR.mkdir(parents=True, exist_ok=True)
-        import json as _json
-
-        REBALANCE_FLAG_FILE.write_text(
-            _json.dumps(data, ensure_ascii=False), encoding="utf-8"
-        )
+        save_json_atomic(REBALANCE_FLAG_FILE, data)
     except Exception as e:
         log.warning(f"리밸런싱 플래그 쓰기 실패 — 무시: {e}")
 
@@ -3301,11 +3668,17 @@ async def quant_monthly_rebalance(ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     # v3.46 — catch-up: 첫 영업일 당일이면 09:30 이후, 그 이후 날짜면 켜진 즉시 발화.
     # (기존엔 첫 영업일 정시 tick에만 발화 → 재시작 시 영영 안 떠 콴텍 슬롯이 멈췄음)
+    biz_state = await _first_business_day_state(now)
+    if biz_state is None:
+        # 모르면 보내지 않는다. 다음 검사(하루 뒤)에는 캐시 달력이 답한다.
+        log.warning("첫 영업일을 판정하지 못해 이번 월간 리밸런싱 검사를 건너뜁니다")
+        return
+    is_first_biz, first_biz_passed = biz_state
     if not _asch.monthly_rebalance_due(
         now,
         already_pushed=False,
-        is_first_biz=is_first_business_day(now),
-        first_biz_passed=_first_business_day_passed(now),
+        is_first_biz=is_first_biz,
+        first_biz_passed=first_biz_passed,
         hour=REBALANCE_HOUR,
         minute=REBALANCE_MINUTE,
     ):
@@ -3317,8 +3690,26 @@ async def quant_monthly_rebalance(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     # 시간 제한을 둔다(2026-10-28). 10-01 14:11 첫 호출이 KRX 응답 없이 멈춘 채 끝나지 않아
     # 이 잡이 "이미 실행 중"으로 25일간 매일 건너뛰어졌고, 10월 추천은 10-26 재시작 뒤에야
     # 나갔다. 끊고 돌아오면 아직 실행 안 된 달이라 다음 검사(하루 뒤)에서 다시 시도한다.
+    # 보유 종목을 먼저 읽는다 — 추천 계산이 "점수를 못 낸 보유 종목"을 탈락과
+    # 구분해 돌려주려면 누가 보유인지 알아야 한다.
     try:
-        text, _ = await _run_quant(quant_run, "recommend")
+        # private API 호출이라 이벤트 루프를 막지 않게 스레드에서
+        _all_slots = await asyncio.to_thread(_list_runtime_paper_slots)
+        _qslot = next((s for s in _all_slots if "콴텍" in s.get("name", "")), None)
+        _qpos = (await asyncio.to_thread(_list_runtime_paper_positions, slot=int(_qslot["id"]))
+                 if _qslot else [])
+    except Exception:
+        _qpos = []
+    _held_tickers = {p["ticker"] for p in _qpos if p.get("quantity", 0) > 0}
+
+    # **계산은 한 번이다(2026-11-12).** 예전에는 보여 줄 글(`quant_run("recommend")`),
+    # 국면(`quant_snapshot`), 실행할 목록(`quant_recommend`)을 세 번 따로 계산했다.
+    # 종목 시세 조회가 호출마다 다르게 실패하므로 **승인한 목록과 사는 목록이 달라질
+    # 수 있었다.** 지금은 한 번의 계산에서 글·목록·커버리지를 함께 받는다.
+    try:
+        bundle = await _run_quant(
+            quant_recommend_bundle, log_path=_bot_signal_path(),
+            held=sorted(_held_tickers))
     except QuantBusy:
         # 다른 콴텍 계산(/test_quant 등)이 도는 중 — 내일 다시. 다만 제한 시간을 넘겨서도
         # 돌고 있으면 멈춘 것이다: 스레드는 재시작 전엔 안 풀리고 그동안 매일 여기서
@@ -3328,26 +3719,18 @@ async def quant_monthly_rebalance(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             log.info("콴텍 계산이 진행 중이라 월간 푸시를 내일로 미룹니다")
             return
         log.warning("콴텍 계산이 %.0f분째 끝나지 않아 월간 푸시를 못 합니다", stuck_min)
-        for uid in pending:
-            try:
-                await ctx.bot.send_message(
-                    chat_id=int(uid),
-                    text=(f"⚠️ 콴텍 계산이 {stuck_min:.0f}분째 멈춰 있어 월간 리밸런싱 추천을 "
-                          "보내지 못했습니다 — 봇을 재시작해 주세요"),
-                )
-            except Exception:
-                pass
+        await _broadcast(
+            ctx,
+            (f"⚠️ 콴텍 계산이 {stuck_min:.0f}분째 멈춰 있어 월간 리밸런싱 추천을 "
+             "보내지 못했습니다 — 봇을 재시작해 주세요"),
+            what="콴텍 멈춤 알림", to=pending)
         return
     except Exception as e:
         log.exception("quant_run 실패")
-        for uid in pending:
-            try:
-                await ctx.bot.send_message(
-                    chat_id=int(uid),
-                    text=f"⚠️ 월간 리밸런싱 추천 실패: {str(e) or type(e).__name__} — 내일 다시 시도합니다",
-                )
-            except Exception:
-                pass
+        await _broadcast(
+            ctx,
+            f"⚠️ 월간 리밸런싱 추천 실패: {str(e) or type(e).__name__} — 내일 다시 시도합니다",
+            what="월간 리밸런싱 실패 알림", to=pending)
         return
 
     header = (
@@ -3355,52 +3738,21 @@ async def quant_monthly_rebalance(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"(슬롯 40% 운용 · plan §5 분산 슬롯 비율)\n\n"
     )
 
-    # 구조화된 추천 목록도 함께 가져옴 (paper 실행용) — v3.29
-    try:
-        snap = await _run_quant(quant_snapshot)
-        phase = snap.consensus_phase if snap else None
-        if phase:  # v3.45 — 월별 국면 실측 캐시 축적(상관 분석용)
-            try:
-                import trade_analytics as _ta
-
-                _ta.record_phase_month(phase)
-            except Exception:
-                # v3.63 — 조용히 삼키지 않는다. **탭 C(국면 판단 정확도)는 이
-                # 캐시가 쌓여야만 측정된다.** 실패가 숨으면 몇 달 뒤에야
-                # "캐시가 안 쌓였다"를 알게 된다.
-                log.warning("국면 캐시 기록 실패 — 탭 C 측정이 밀립니다",
-                            exc_info=True)
-        # **월간 리밸런싱은 콴텍봇의 진짜 판단이다 — 남긴다(2026-09-02).**
-        # 예전에는 추천이 텔레그램으로만 나가고 종목·점수가 어디에도 남지
-        # 않아 탭 B가 잴 원자료가 없었다.
-        if not phase:
-            # 추천이 비면 기존 보유가 전부 "퇴출"로 계산된다 — 국면을 모르면 보내지 않는다
-            raise RuntimeError("국면 판정 없음")
-        recs = await _run_quant(quant_recommend, phase, log_path=_bot_signal_path())
-    except Exception:
-        # 빈 추천으로 푸시하면 그 달이 "보냄"으로 기록돼 묻힌다 — 승인해도 살 게 없다.
-        # 시간 초과든 KRX 오류든 보내지 않고 내일 다시 시도한다(2026-10-28 리뷰).
-        log.warning("콴텍 추천 목록 계산 실패 — 푸시하지 않고 내일 다시 시도", exc_info=True)
+    text, recs, phase = bundle.text, list(bundle.recs or []), bundle.phase
+    _record_quant_phase(phase)
+    if not phase or not recs:
+        # 빈 추천으로 푸시하면 그 달이 "보냄"으로 기록돼 묻힌다 — 승인해도 살 게 없고,
+        # 추천이 비면 기존 보유가 전부 "퇴출"로 계산된다. 보내지 않고 내일 다시 시도한다
+        # (2026-10-28 리뷰).
+        log.warning("콴텍 추천 목록 계산 실패(%s) — 푸시하지 않고 내일 다시 시도",
+                    bundle.error or "국면 판정 없음")
         return
+    executable, blocked_why = _quant_executable(bundle)
 
     # ── diff 계산 (기존 포지션 vs 새 추천) ─────────────────────────────
-    try:
-        # private API 호출이라 이벤트 루프를 막지 않게 스레드에서
-        _all_slots = await asyncio.to_thread(_list_runtime_paper_slots)
-        _qslot = next((s for s in _all_slots if "콴텍" in s.get("name", "")), None)
-        _qpos = (await asyncio.to_thread(_list_runtime_paper_positions, slot=int(_qslot["id"]))
-                 if _qslot else [])
-    except Exception:
-        _qpos = []
-
-    # v3.46 fix: StockRecommendation(객체)/dict 모두 안전 처리. 기존 getattr 기본값이
-    # r.get을 항상 평가해 객체일 때 AttributeError로 catch-up 잡이 크래시했음.
-    _rec_tickers = (
-        {(r.ticker if hasattr(r, "ticker") else r.get("ticker", "")) for r in recs}
-        if recs
-        else set()
-    )
-    _held_tickers = {p["ticker"] for p in _qpos if p.get("quantity", 0) > 0}
+    # v3.46 fix: StockRecommendation(객체)/dict 모두 안전 처리.
+    _rec_tickers = {
+        (r.ticker if hasattr(r, "ticker") else r.get("ticker", "")) for r in recs}
     _q_keep = _held_tickers & _rec_tickers
     _q_exit = _held_tickers - _rec_tickers
     _q_enter = _rec_tickers - _held_tickers
@@ -3411,7 +3763,7 @@ async def quant_monthly_rebalance(ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     # v3.46 — 성과 기반 비중 제안 첨부(추천 전용, 자동 적용 안 함). 표본 얇으면 중립 문구.
     try:
-        _fb = _sfeedback.proposal()
+        _fb = await asyncio.to_thread(_sfeedback.proposal)   # 원장 통계 조회 — 루프 밖에서
     except Exception as e:
         log.warning(f"비중 제안 생성 실패 — 생략: {e}")
         _fb = ""
@@ -3420,14 +3772,8 @@ async def quant_monthly_rebalance(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     for uid in pending:
         try:
             full = header + text + diff_line + fb_block
-            parts = split_for_telegram(full)
-            for part in parts[:-1]:
-                await ctx.bot.send_message(
-                    chat_id=int(uid),
-                    text=part,
-                    disable_web_page_preview=True,
-                )
-            # 마지막 파트에 승인 버튼 부착
+            # 마지막 조각에 승인 버튼 부착(분할은 tg_send가 한다 — 예전에는 마지막
+            # 조각에 질문 문구를 덧붙이며 4096자를 넘길 수 있었다)
             kb = InlineKeyboardMarkup(
                 [
                     [
@@ -3442,16 +3788,29 @@ async def quant_monthly_rebalance(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                     ]
                 ]
             )
-            await ctx.bot.send_message(
-                chat_id=int(uid),
-                text=parts[-1] + "\n\n📌 콴텍봇 슬롯 paper 실행하시겠습니까?",
-                reply_markup=kb,
+            if not executable:
+                # 글은 보여 주되 실행 버튼은 붙이지 않는다. '보냄'으로 적지 않으므로
+                # 내일 다시 계산한다 — 그때 커버리지가 차면 버튼이 붙어 간다.
+                await _tg.send_text(
+                    ctx.bot, int(uid),
+                    full + f"\n\n⚠️ 이번 계산은 실행하지 않습니다 — {blocked_why}\n"
+                           "내일 다시 계산해 보냅니다.",
+                    what="콴텍 월간 리밸런싱(실행 보류)", logger=log,
+                    disable_web_page_preview=True,
+                )
+                log.warning("콴텍 월간 추천 실행 보류 user_id=%s: %s", uid, blocked_why)
+                continue
+            sent = await _tg.send_text(
+                ctx.bot, int(uid),
+                full + "\n\n📌 콴텍봇 슬롯 paper 실행하시겠습니까?",
+                reply_markup=kb, what="콴텍 월간 리밸런싱", logger=log,
                 disable_web_page_preview=True,
             )
-            _PENDING_REBALANCE[uid] = recs
-            _PENDING_REBALANCE_MONTH[uid] = month_key
-            # 재시작에도 살아남게 디스크에 남긴다(v3.59)
-            _rp.save_pending(REBALANCE_PENDING_FILE, uid, month_key, recs)
+            if not sent.ok:
+                # 버튼이 붙은 마지막 조각까지 가야 "보냄"이다 — 아니면 내일 다시 보낸다
+                raise RuntimeError("전송 실패")
+            # 재시작에도 살아남게 디스크에 남긴다(v3.59, 저장소는 2026-11-12에 통합)
+            _pending_put("quant", uid, month_key, recs)
             _rp.mark_pushed(flag, month_key, uid, now.date())
             log.info(
                 f"  → user_id={uid} 발송 완료 (청산 {len(_q_exit)} / 신규 {len(_q_enter)})"
@@ -3489,9 +3848,7 @@ def _load_kium_flag() -> dict:
 
 
 def _save_kium_flag(data: dict) -> None:
-    KIUM_FLAG_FILE.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    save_json_atomic(KIUM_FLAG_FILE, data, indent=2)
 
 
 async def kium_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3519,14 +3876,8 @@ async def kium_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         results = await asyncio.to_thread(kium_scan, market="KOSPI200", top_n=8)
     except Exception as e:
         log.exception("kium_scan 실패")
-        for uid in pending:
-            try:
-                await ctx.bot.send_message(
-                    chat_id=int(uid),
-                    text=f"⚠️ 키움봇 주간 스캔 실패: {e}",
-                )
-            except Exception:
-                pass
+        await _broadcast(ctx, f"⚠️ 키움봇 주간 스캔 실패: {e}",
+                         what="키움 스캔 실패 알림", to=pending)
         return
 
     if not results:
@@ -3534,10 +3885,15 @@ async def kium_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     # ── diff 계산 (기존 포지션 vs 새 추천) ─────────────────────────────
+    # 승인 콜백·콴텍 잡과 같은 읽기 경로(런타임)를, 이벤트 루프 밖에서 쓴다.
+    # 예전에는 여기만 `_pdb`를 루프 위에서 직접 읽었다 — private API가 쓰기를 맡은
+    # 환경에서는 승인 때 보는 보유와 알림의 diff가 서로 다른 원본을 볼 수 있었다.
     try:
-        _all_slots = _pdb.list_slots()
+        _all_slots = await asyncio.to_thread(_list_runtime_paper_slots)
         _kslot = next((s for s in _all_slots if "키움" in s.get("name", "")), None)
-        _existing_pos = _pdb.list_positions(slot=int(_kslot["id"])) if _kslot else []
+        _existing_pos = (
+            await asyncio.to_thread(_list_runtime_paper_positions, slot=int(_kslot["id"]))
+            if _kslot else [])
     except Exception:
         _existing_pos = []
 
@@ -3597,14 +3953,15 @@ async def kium_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                     ]
                 ]
             )
-            await ctx.bot.send_message(
-                chat_id=int(uid),
-                text=scan_text + "\n\n📌 키움봇 슬롯 paper 실행하시겠습니까?",
-                reply_markup=kb_uid,
+            sent = await _tg.send_text(
+                ctx.bot, int(uid),
+                scan_text + "\n\n📌 키움봇 슬롯 paper 실행하시겠습니까?",
+                reply_markup=kb_uid, what="키움 주간 스캔", logger=log,
                 disable_web_page_preview=True,
             )
-            _PENDING_KIUM[uid] = results
-            _PENDING_KIUM_WEEK[uid] = week_key
+            if not sent.ok:
+                raise RuntimeError("전송 실패")      # 이번 주 "보냄"으로 남기지 않는다
+            _pending_put("kium", uid, week_key, results)
             pushed.add(uid)
             log.info(f"  → user_id={uid} 발송 완료 (청산 {n_exit} / 신규 {n_enter})")
         except Exception as e:
@@ -3617,305 +3974,97 @@ async def kium_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     _save_kium_flag(flag)
 
 
+def _rebalance_deps(*, buy, sell) -> "_rx.Deps":
+    """승인 실행 흐름(`rebalance_exec.run_approval`)이 바깥에 시키는 일을 묶는다.
+
+    전부 **부를 때** 이 모듈의 이름을 찾는다(람다) — 테스트가 `_get_realtime_price`
+    같은 모듈 속성을 갈아 끼우면 흐름도 그것을 쓴다. 원장 쓰기(`buy`·`sell`)만은
+    콜백이 직접 만들어 넘긴다: 어느 함수가 원장에 쓰는지가 콜백에 보여야 한다.
+    """
+    return _rx.Deps(
+        list_positions=lambda slot_id: _list_runtime_paper_positions(slot=int(slot_id)),
+        realtime_price=lambda ticker: _get_realtime_price(ticker),      # 청산 — 폴백 허용
+        execution_price=lambda ticker: _get_execution_price(ticker),    # 매수 — 폴백 금지
+        post_exit_snapshot=lambda slot_id, cash, positions, sold: _post_exit_snapshot(
+            slot_id, cash, positions, sold),
+        equity_budget=lambda cash, positions, new, source: _equity_budget(
+            cash, positions, new, source=source),
+        equity_block_line=lambda budget: _equity_block_line(budget),
+        hard_stop_reason=lambda slot_name: _slot_hard_stop_reason(slot_name),
+        fill_stale_block=lambda resolved: _fill_price_stale_block(resolved),
+        apply_second_pass=lambda resolved, alloc, budget, source: _apply_second_pass(
+            resolved, alloc, budget, source=source),
+        now_kst=lambda: _now_kst(),
+        paper_sell=sell,
+        paper_buy=buy,
+    )
+
+
+@_authorized_cb("kium_paper")
 async def handle_kium_paper_callback(
     update: Update, ctx: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """키움봇 InlineKeyboard 승인/거부 -> paper_db 매매 실행."""
-    query = update.callback_query
-    await query.answer()
-    if not query.data or not query.data.startswith("kium_paper:"):
-        return
-    parts = query.data.split(":")
-    if len(parts) < 4:
-        return
-    cb_action = parts[1]
-    uid = int(parts[2])
-    week_key = parts[3]
+    """키움봇 InlineKeyboard 승인/거부 -> paper_db 매매 실행.
 
-    if update.effective_user.id != uid:
+    실행 흐름(청산 → 예산 → 관문 → 체결가 확정 → 기록)은 콴텍과 **한 벌**이다 —
+    `rebalance_exec.run_approval`. 여기에는 버튼 처리와 키움만의 사정만 남긴다.
+    """
+    query = update.callback_query
+    cb = _guard.parse_owned(query.data, "kium_paper")
+    if cb is None:
+        return
+    cb_action, uid, week_key = cb.action, cb.uid, cb.period
+
+    if _guard.user_id(update) != uid:
         await query.message.reply_text("다른 사용자의 버튼입니다.")
         return
 
     if cb_action == "skip":
-        _PENDING_KIUM.pop(uid, None)
-        _PENDING_KIUM_WEEK.pop(uid, None)
-        await query.edit_message_reply_markup(reply_markup=None)
+        _pending_drop("kium", uid, week_key)
+        await _remove_buttons(query)
         await query.message.reply_text(f"⏭ {week_key} 키움봇 스캔 건너뜁니다.")
         log.info(f"키움봇 paper 거부 — user={uid}, week={week_key}")
         return
 
-    results = _PENDING_KIUM.pop(uid, [])
-    _PENDING_KIUM_WEEK.pop(uid, None)
-    await query.edit_message_reply_markup(reply_markup=None)
-
-    if not results:
-        await query.message.reply_text(
-            "저장된 스캔 결과가 없습니다. 봇이 재시작됐거나 이미 처리됐을 수 있습니다."
-        )
+    claimed = await _claim_approval(
+        update, cb, kind="kium", slot_keyword="키움",
+        none_text="저장된 스캔 결과가 없습니다. 봇이 재시작됐거나 이미 처리됐을 수 있습니다.")
+    if claimed is None:
         return
+    results, kium_slot = claimed
 
-    try:
-        slots = _list_runtime_paper_slots()
-        kium_slot = next((s for s in slots if "키움" in s.get("name", "")), None)
-        if not kium_slot:
-            kium_slot = slots[1] if len(slots) > 1 else slots[0]
-        slot_id = kium_slot["id"]
-        slot_cap = kium_slot.get("current_capital", 0)
-        slot_name = kium_slot.get("name", "키움")
-    except Exception as e:
-        await query.message.reply_text(f"슬롯 조회 실패: {e}")
-        return
-
-    await query.message.reply_text(
-        f"⏳ {week_key} 키움봇 실행 중... ({len(results)}종목, 자본 {slot_cap:,.0f}원)"
-    )
-    lines_result = []
-
-    # 기존 손절 기준 초과 포지션 정리 (-7% 하드스탑)
-    STOP_LOSS_PCT = -7.0
-    try:
-        existing = _list_runtime_paper_positions(slot=int(slot_id))
-    except Exception:
-        existing = []
-
-    kium_tickers = {r["ticker"] for r in results}
-    for position_index, pos in enumerate(existing):
-        avg = pos.get("avg_price", 0)
-        qty = pos.get("quantity", 0)
-        ticker = pos.get("ticker", "")
-        if avg <= 0 or qty <= 0:
-            continue
-        # 현재가 조회
-        cur_price = (
-            next(
-                (r.get("current_price", 0) for r in results if r["ticker"] == ticker), 0
-            )
-            or avg
-        )
-        pnl_pct = (cur_price - avg) / avg * 100 if avg > 0 else 0
-        should_sell = (pnl_pct <= STOP_LOSS_PCT) or (ticker not in kium_tickers)
-        if should_sell:
-            try:
-                notes = f"[AUTO] {week_key} 키움봇 청산 (pnl {pnl_pct:.1f}%)"
-                if _PRIVATE_PAPER_WRITE_EXECUTOR is None:
-                    _direct_paper_write(
-                        _pdb.record_sell,
-                        int(slot_id),
-                        ticker,
-                        qty,
-                        cur_price,
-                        notes=notes,
-                    )
-                else:
-                    await _execute_private_paper_write(
-                        caller="telegram-kium",
-                        action="sell",
-                        slot_id=int(slot_id),
-                        actor_id=uid,
-                        source_event_id=update.update_id,
-                        item_key=f"sell-{position_index}",
-                        ticker=ticker,
-                        quantity=int(qty),
-                        price=float(cur_price),
-                        notes=notes,
-                        user_approved=True,
-                        policy_approved=False,
-                    )
-                reason = f"손절({pnl_pct:.1f}%)" if pnl_pct <= STOP_LOSS_PCT else "교체"
-                lines_result.append(
-                    f"  📤 {pos.get('name', ticker)} {qty}주 @{cur_price:,.0f}원 매도 [{reason}]"
-                )
-            except Exception as ex:
-                lines_result.append(f"  ⚠ {ticker} 매도 실패: {ex}")
-
-    # 신규 종목 균등 매수 (이미 보유 중이면 건너뜀)
-    existing_tickers = {p["ticker"] for p in existing if p.get("quantity", 0) > 0}
-    new_results = [r for r in results if r["ticker"] not in existing_tickers]
-    # v3.59 — **목표 주식 비중을 실제 예산으로 옮긴다.**
-    # 예전: `slot_cap / len(results)` — 분자는 현금만, 분모는 보유분 포함.
-    # 목표라는 개념이 없어 보유/현금 구성에 따라 결과가 71~100%를 떠다녔다
-    # (2026-08-31 실측: 이번 배치는 '의도 73.1%'였는데 정수 내림으로 66.7%).
-    alloc_per, _budget = _equity_budget(
-        slot_cap, existing, new_results, source=f"{week_key} 키움봇")
-
-    hard_stop = _slot_hard_stop_reason(slot_name)
-    if hard_stop:
-        new_results = []          # 매도·교체는 이미 위에서 끝났고, 신규 진입만 막는다
-        lines_result.append(f"  🛑 {hard_stop}")
-    _over = _equity_block_line(_budget)
-    if _over:
-        new_results = []          # 강제 매도는 하지 않는다 — 신규 진입만 막는다
-        lines_result.append(f"  {_over}")
-
-    # v3.49: 진입 근거 태그 — 스캔 순위는 필터 전 원본 목록 기준이라야 의미가 있다
-    _rank_of = {r.get("ticker"): i + 1 for i, r in enumerate(results)}
-
-
-    # v3.51: 진입가 스테일 관문. 한 배치의 여러 종목이 같은 과거 날짜 종가와 원 단위까지
-    # 일치하면 오래된 가격이다(2026-06-08 사고: 8종목이 4거래일 전 종가와 일치 → −678만원).
-    # 틀린 진입가로 사면 손절·성과·회고가 전부 오염되므로 매수만 막는다. 매도는 막지 않는다.
-    if new_results:
-        try:
-            import price_sanity as _ps
-
-            _v = await asyncio.to_thread(
-                _ps.check_batch,
-                [{"ticker": r["ticker"], "name": r["name"],
-                  "price": r.get("current_price", 0)} for r in new_results],
-                _now_kst().strftime("%Y%m%d"))
-            if _v["stale"]:
-                lines_result.append(_ps.format_block(_v))
-                new_results = []
-            elif _v.get("warnings"):
-                lines_result.append(_ps.format_warnings(_v))
-        except Exception:
-            log.warning("진입가 점검 실패 — 통과시킴", exc_info=True)
-
-    # v3.50: 장외 신호는 체결하지 않고 큐에 넣는다.
-    # 21시의 "현재가"는 당일 종가라 실전에서는 그 가격에 살 수 없다.
-    import pending_orders as _po
-
-    _now_kst_ = _now_kst()
-    if new_results and not _po.is_market_hours(_now_kst_):
-        _queued = []
-        for _r in new_results:
-            _px = _r.get("current_price", 0)
-            if not _px or _px <= 0:
-                continue
-            try:
-                import entry_tags as _et
-                _tags = _et.kium_tags(_r, _rank_of.get(_r["ticker"]))
-            except Exception:
-                _tags = []
-            _queued.append(_po.make_order(
-                slot=slot_name, ticker=_r["ticker"], name=_r["name"],
-                signal_price=float(_px), alloc=float(alloc_per),
-                signal_at=_now_kst_, source=f"{week_key} 키움봇", tags=_tags))
-        if _queued:
-            await asyncio.to_thread(_po.enqueue, _queued)
-            lines_result.append(_po.format_queued(_queued))
-            new_results = []
-
-    # v3.53: 체결가는 스캔가(일봉 종가)가 아니라 **실행 시점 실시세**로 확정한다.
-    # 스캔 결과의 current_price는 일봉 마지막 종가라, 장중에 사도 전 거래일 종가가
-    # 진입가로 남는다. 실시세를 못 얻으면 일봉으로 대체하지 않고 대기 큐로 보낸다.
-    _resolved: dict = {}
-    if new_results:
-        import execution_price as _ep
-
-        _live = await asyncio.gather(
-            *(asyncio.to_thread(_get_execution_price, r["ticker"]) for r in new_results)
-        )
-        _res = _ep.resolve_batch(
-            [{"ticker": r["ticker"], "name": r["name"], "price": r.get("current_price", 0)}
-             for r in new_results],
-            {r["ticker"]: px for r, px in zip(new_results, _live)}, alloc_per)
-        _note = _ep.format_resolution(_res)
-        if _note:
-            lines_result.append(_note)
-        _defer = [r for r in _res if r["verdict"] == "defer"]
-        if _defer:
-            _queued = []
-            for _d in _defer:
-                _src = next(r for r in new_results if r["ticker"] == _d["ticker"])
-                try:
-                    import entry_tags as _et
-                    _tags = _et.kium_tags(_src, _rank_of.get(_d["ticker"]))
-                except Exception:
-                    _tags = []
-                _queued.append(_po.make_order(
-                    slot=slot_name, ticker=_d["ticker"], name=_d["name"],
-                    signal_price=float(_d["signal_price"]), alloc=float(alloc_per),
-                    signal_at=_now_kst_, source=f"{week_key} 키움봇", tags=_tags))
-            if _queued:
-                await asyncio.to_thread(_po.enqueue, _queued)
-        _resolved = {r["ticker"]: r for r in _res if r["verdict"] == "fill"}
-        # 체결가 자체가 오래된 종가면 여기서 막는다(스캔가 관문과 별개다 —
-        # 손실을 만드는 것은 기록되는 가격이다).
-        _fill_stale = _fill_price_stale_block(_resolved)
-        if _fill_stale:
-            lines_result.append(_fill_stale)
-            _resolved = {}
-        new_results = [r for r in new_results if r["ticker"] in _resolved]
-        _apply_second_pass(_resolved, alloc_per, _budget,
-                           source=f"{week_key} 키움봇")
-
-    for result_index, r in enumerate(new_results):
-        _fill = _resolved[r["ticker"]]
-        price, qty = _fill["price"], _fill["qty"]
-        try:
-            notes = f"[AUTO] {week_key} 키움봇"
-            try:  # 태그는 부가 정보다 — 실패해도 매수를 막지 않는다
-                import entry_tags
-
-                notes = entry_tags.format_note(
-                    notes, entry_tags.kium_tags(r, _rank_of.get(r["ticker"]))
-                )
-            except Exception:
-                log.warning("키움 진입 태그 생성 실패", exc_info=True)
-            if _PRIVATE_PAPER_WRITE_EXECUTOR is None:
-                _direct_paper_write(
-                    _pdb.record_buy,
-                    int(slot_id),
-                    r["ticker"],
-                    r["name"],
-                    qty,
-                    price,
-                    notes=notes,
-                )
-            else:
-                await _execute_private_paper_write(
-                    caller="telegram-kium",
-                    action="buy",
-                    slot_id=int(slot_id),
-                    actor_id=uid,
-                    source_event_id=update.update_id,
-                    item_key=f"buy-{result_index}",
-                    ticker=r["ticker"],
-                    name=r["name"],
-                    quantity=qty,
-                    price=float(price),
-                    notes=notes,
-                    user_approved=True,
-                    policy_approved=False,
-                )
-            lines_result.append(
-                f"  📥 {r['name']}({r['ticker']}) {qty}주 @{price:,.0f}원 = {qty*price:,.0f}원"
-            )
-        except Exception as ex:
-            lines_result.append(f"  ⚠ {r['name']} 매수 실패: {ex}")
-
-    sep = "\n"
-    result_msg = (
-        f"✅ {week_key} 키움봇 paper 완료\n"
-        f"슬롯: {slot_name} ({slot_cap:,.0f}원 / {len(results)}종목)\n\n"
-        + sep.join(lines_result)
-        + "\n\n📊 http://localhost:8080 → 📊 키움봇 신호 탭"
-    )
-    for part in split_for_telegram(result_msg):
+    outcome = await _rx.run_approval(
+        _rx.KIUM,
+        _rebalance_deps(
+            buy=lambda **kw: _paper_buy(_pdb.record_buy, **kw),
+            sell=lambda **kw: _paper_sell(_pdb.record_sell, **kw)),
+        recs=results, slot=kium_slot, period=week_key,
+        actor_id=uid, source_event_id=update.update_id,
+        notify=query.message.reply_text)
+    for part in split_for_telegram(outcome.message):
         await query.message.reply_text(part, disable_web_page_preview=True)
-    log.info(f"키움봇 paper 완료 — {len(lines_result)}건, week={week_key}")
+    log.info(f"키움봇 paper 완료 — {len(outcome.lines)}건, week={week_key}")
 
 
 # ─── 콴텍봇 paper 매매 승인 콜백 (v3.29) ────────────────────────────────────
 
 
+@_authorized_cb("quant_paper")
 async def handle_quant_paper_callback(
     update: Update, ctx: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """InlineKeyboard 승인/거부 -> paper_db 매매 실행."""
-    query = update.callback_query
-    await query.answer()
-    if not query.data or not query.data.startswith("quant_paper:"):
-        return
-    parts = query.data.split(":")
-    if len(parts) < 4:
-        return
-    cb_action = parts[1]
-    uid = int(parts[2])
-    month_key = parts[3]
+    """InlineKeyboard 승인/거부 -> paper_db 매매 실행.
 
-    if update.effective_user.id != uid:
+    실행 흐름은 키움과 한 벌이다(`rebalance_exec.run_approval`). 콴텍만의 사정은
+    "실행·건너뜀을 월 플래그에 남긴다"뿐이다.
+    """
+    query = update.callback_query
+    cb = _guard.parse_owned(query.data, "quant_paper")
+    if cb is None:
+        return
+    cb_action, uid, month_key = cb.action, cb.uid, cb.period
+
+    if _guard.user_id(update) != uid:
         await query.message.reply_text("다른 사용자의 버튼입니다.")
         return
 
@@ -3932,300 +4081,37 @@ async def handle_quant_paper_callback(
             log.warning("리밸런싱 실행 기록 실패", exc_info=True)
 
     if cb_action == "skip":
-        _PENDING_REBALANCE.pop(uid, None)
-        _PENDING_REBALANCE_MONTH.pop(uid, None)
-        _rp.clear_pending(REBALANCE_PENDING_FILE)
+        _pending_drop("quant", uid, month_key)
         _record_decision()
-        await query.edit_message_reply_markup(reply_markup=None)
+        await _remove_buttons(query)
         await query.message.reply_text(f"⏭ {month_key} 리밸런싱 건너닙니다.")
         log.info(f"콴텍봇 paper 리밸런싱 거부 — user={uid}, month={month_key}")
         return
 
-    recs = _PENDING_REBALANCE.pop(uid, [])
-    _PENDING_REBALANCE_MONTH.pop(uid, None)
-    if not recs:
-        # v3.59 — 메모리에 없으면 디스크에서 되살린다. 봇 재시작으로 추천이
-        # 사라져 그 달이 통째로 넘어가는 일이 2026-07에 실제로 있었다.
-        recs = _rp.load_pending(REBALANCE_PENDING_FILE, uid, month_key)
-        if recs:
-            log.info("콴텍 승인 대기 %d건을 디스크에서 복원 — user=%s, month=%s",
-                     len(recs), uid, month_key)
-    await query.edit_message_reply_markup(reply_markup=None)
-
-    if not recs:
-        await query.message.reply_text(
+    # v3.59 — 메모리에 없으면 디스크에서 되살린다(`_pending_take`). 봇 재시작으로
+    # 추천이 사라져 그 달이 통째로 넘어가는 일이 2026-07에 실제로 있었다.
+    claimed = await _claim_approval(
+        update, cb, kind="quant", slot_keyword="콴텍",
+        none_text=(
             f"저장된 {month_key} 추천 종목이 없습니다. "
             "봇 재시작 전에 발송된 알림이거나 이미 처리된 달입니다.\n"
-            "`/콴텍 추천`으로 다시 받으실 수 있습니다."
-        )
+            "`/콴텍 추천`으로 다시 받으실 수 있습니다."))
+    if claimed is None:
         return
+    recs, quant_slot = claimed
 
-    try:
-        slots = _list_runtime_paper_slots()
-        quant_slot = next((s for s in slots if "콴텍" in s.get("name", "")), slots[0])
-        slot_id = quant_slot["id"]
-        slot_cap = quant_slot.get("current_capital", 0)
-        slot_name = quant_slot.get("name", "콴텍")
-    except Exception as e:
-        await query.message.reply_text(f"슬롯 조회 실패: {e}")
-        return
-
-    n_recs = len(recs)
-    await query.message.reply_text(f"⏳ {month_key} 리밸런싱 실행 중... ({n_recs}종목)")
-
-    lines_result = []
-    try:
-        existing = _list_runtime_paper_positions(slot=int(slot_id))
-    except Exception:
-        existing = []
-
-    # ── diff 계산 — 퇴출 종목만 청산, 유지 종목은 그대로 ────────────────────
-    def _rec_attr(rec, key, default=None):
-        return getattr(rec, key, None) if hasattr(rec, key) else rec.get(key, default)
-
-    rec_tickers = {_rec_attr(r, "ticker", "") for r in recs}
-    held = {p["ticker"]: p for p in existing if p.get("quantity", 0) > 0}
-
-    # 1) 퇴출 청산: 현재 보유 중이지만 새 추천에 없는 종목
-    for position_index, (ticker, pos) in enumerate(held.items()):
-        if ticker in rec_tickers:
-            continue  # 유지 → 손대지 않음
-        try:
-            avg = float(pos.get("avg_price", 0))
-            qty = int(pos.get("quantity", 0))
-            if qty <= 0 or avg <= 0:
-                continue
-            # 청산은 폴백을 허용한다(가격을 모르면 정리 자체를 못 함).
-            # 다만 **평균단가로 채우지 않는다** — 그러면 손익 0%인 가짜 청산이 기록된다.
-            cur = await asyncio.to_thread(_get_realtime_price, ticker)
-            if not cur or cur <= 0:
-                lines_result.append(
-                    f"  ⚠ {pos.get('name', ticker)}: 시세를 얻지 못해 퇴출청산 보류 "
-                    f"— 장중 모니터가 다시 판정합니다")
-                continue
-            notes = f"[AUTO] {month_key} 콴텍봇 퇴출청산"
-            if _PRIVATE_PAPER_WRITE_EXECUTOR is None:
-                _direct_paper_write(
-                    _pdb.record_sell,
-                    int(slot_id),
-                    ticker,
-                    qty,
-                    cur,
-                    notes=notes,
-                )
-            else:
-                await _execute_private_paper_write(
-                    caller="telegram-quant",
-                    action="sell",
-                    slot_id=int(slot_id),
-                    actor_id=uid,
-                    source_event_id=update.update_id,
-                    item_key=f"sell-{position_index}",
-                    ticker=ticker,
-                    quantity=qty,
-                    price=float(cur),
-                    notes=notes,
-                    user_approved=True,
-                    policy_approved=False,
-                )
-            pname = pos.get("name", ticker)
-            pnl_pct = (cur - avg) / avg * 100 if avg > 0 else 0
-            lines_result.append(
-                f"  📤 {pname} {qty}주 @{cur:,.0f}원 매도 (avg {avg:,.0f} / pnl {pnl_pct:+.1f}%)"
-            )
-        except Exception as ex:
-            lines_result.append(f"  ⚠ {pos.get('ticker','?')} 매도 실패: {ex}")
-
-    # 2) 유지 종목 현황 표시
-    for ticker in rec_tickers & held.keys():
-        pos = held[ticker]
-        avg = float(pos.get("avg_price", 0))
-        qty = int(pos.get("quantity", 0))
-        lines_result.append(
-            f"  ♻️ {pos.get('name', ticker)} {qty}주 유지 (평균가 {avg:,.0f}원)"
-        )
-
-    # 3) 신규 매수: 새 추천에 있지만 보유 안 한 것만
-    new_recs = [r for r in recs if _rec_attr(r, "ticker", "") not in held]
-
-    # v3.49: 진입 근거 태그 — 국면은 스캔 때 기록해 둔 캐시에서 읽는다(추가 조회 없음)
-    _entry_phase = None
-    try:
-        import trade_analytics as _ta_phase
-
-        _entry_phase = _ta_phase.load_phase_months().get(month_key)
-    except Exception:
-        log.warning("국면 캐시 조회 실패", exc_info=True)
-
-    hard_stop = _slot_hard_stop_reason(slot_name)
-    if hard_stop:
-        new_recs = []             # 퇴출 청산은 이미 끝났고, 신규 진입만 막는다
-        lines_result.append(f"  🛑 {hard_stop}")
-    if new_recs:
-        # 청산 후 슬롯 자본 재조회
-        try:
-            _refreshed = _runtime_paper_slot_summary(int(slot_id))
-            available_cap = (
-                float(_refreshed.get("current_capital", slot_cap))
-                if _refreshed
-                else slot_cap
-            )
-        except Exception:
-            available_cap = slot_cap
-        alloc_per, _budget = _equity_budget(
-            available_cap, existing, new_recs, source=f"{month_key} 콴텍봇")
-        _over = _equity_block_line(_budget)
-        if _over:
-            new_recs = []         # 강제 매도는 하지 않는다 — 신규 진입만 막는다
-            lines_result.append(f"  {_over}")
-
-        # v3.51: 진입가 스테일 관문 (키움 경로와 같은 이유)
-        if new_recs:
-            try:
-                import price_sanity as _ps
-
-                _v = await asyncio.to_thread(
-                    _ps.check_batch,
-                    [{"ticker": _rec_attr(r, "ticker", ""), "name": _rec_attr(r, "name", "?"),
-                      "price": _rec_attr(r, "current_price", 0) or 0} for r in new_recs],
-                    _now_kst().strftime("%Y%m%d"))
-                if _v["stale"]:
-                    lines_result.append(_ps.format_block(_v))
-                    new_recs = []
-                elif _v.get("warnings"):
-                    lines_result.append(_ps.format_warnings(_v))
-            except Exception:
-                log.warning("진입가 점검 실패 — 통과시킴", exc_info=True)
-
-        # v3.50: 장외 신호는 체결하지 않고 큐에 넣는다(키움 경로와 같은 이유)
-        import pending_orders as _po
-
-        _now_q = _now_kst()
-        if not _po.is_market_hours(_now_q):
-            _queued = []
-            for _rec in new_recs:
-                _px = _rec_attr(_rec, "current_price", 0) or 0
-                if _px <= 0:
-                    continue
-                try:
-                    import entry_tags as _et
-                    _tags = _et.quant_tags(_rec, _entry_phase)
-                except Exception:
-                    _tags = []
-                _queued.append(_po.make_order(
-                    slot=slot_name, ticker=_rec_attr(_rec, "ticker", ""),
-                    name=_rec_attr(_rec, "name", "?"), signal_price=float(_px),
-                    alloc=float(alloc_per), signal_at=_now_q,
-                    source=f"{month_key} 콴텍봇", tags=_tags))
-            if _queued:
-                await asyncio.to_thread(_po.enqueue, _queued)
-                lines_result.append(_po.format_queued(_queued))
-                new_recs = []
-
-        # v3.53: 체결가는 실행 시점 실시세로 확정한다(키움 경로와 같은 이유)
-        _resolved: dict = {}
-        if new_recs:
-            import execution_price as _ep
-
-            _live = await asyncio.gather(
-                *(asyncio.to_thread(_get_execution_price, _rec_attr(r, "ticker", ""))
-                  for r in new_recs))
-            _res = _ep.resolve_batch(
-                [{"ticker": _rec_attr(r, "ticker", ""), "name": _rec_attr(r, "name", "?"),
-                  "price": _rec_attr(r, "current_price", 0) or 0} for r in new_recs],
-                {_rec_attr(r, "ticker", ""): px for r, px in zip(new_recs, _live)},
-                alloc_per)
-            _note = _ep.format_resolution(_res)
-            if _note:
-                lines_result.append(_note)
-            _defer = [r for r in _res if r["verdict"] == "defer"]
-            if _defer:
-                _queued = []
-                for _d in _defer:
-                    _src = next(r for r in new_recs
-                                if _rec_attr(r, "ticker", "") == _d["ticker"])
-                    try:
-                        import entry_tags as _et
-                        _tags = _et.quant_tags(_src, _entry_phase)
-                    except Exception:
-                        _tags = []
-                    _queued.append(_po.make_order(
-                        slot=slot_name, ticker=_d["ticker"], name=_d["name"],
-                        signal_price=float(_d["signal_price"]), alloc=float(alloc_per),
-                        signal_at=_now_q, source=f"{month_key} 콴텍봇", tags=_tags))
-                if _queued:
-                    await asyncio.to_thread(_po.enqueue, _queued)
-            _resolved = {r["ticker"]: r for r in _res if r["verdict"] == "fill"}
-            _fill_stale = _fill_price_stale_block(_resolved)
-            if _fill_stale:
-                lines_result.append(_fill_stale)
-                _resolved = {}
-            new_recs = [r for r in new_recs
-                        if _rec_attr(r, "ticker", "") in _resolved]
-            _apply_second_pass(_resolved, alloc_per, _budget,
-                               source=f"{month_key} 콴텍봇")
-
-        for result_index, rec in enumerate(new_recs):
-            try:
-                name = _rec_attr(rec, "name", "?")
-                tkr = _rec_attr(rec, "ticker", "")
-                _fill = _resolved[tkr]
-                price, qty = _fill["price"], _fill["qty"]
-                notes = f"[AUTO] {month_key} 콴텍봇 신규"
-                try:  # 태그는 부가 정보다 — 실패해도 매수를 막지 않는다
-                    import entry_tags
-
-                    notes = entry_tags.format_note(
-                        notes, entry_tags.quant_tags(rec, _entry_phase)
-                    )
-                except Exception:
-                    log.warning("콴텍 진입 태그 생성 실패", exc_info=True)
-                if _PRIVATE_PAPER_WRITE_EXECUTOR is None:
-                    _direct_paper_write(
-                        _pdb.record_buy,
-                        int(slot_id),
-                        tkr,
-                        name,
-                        qty,
-                        price,
-                        notes=notes,
-                    )
-                else:
-                    await _execute_private_paper_write(
-                        caller="telegram-quant",
-                        action="buy",
-                        slot_id=int(slot_id),
-                        actor_id=uid,
-                        source_event_id=update.update_id,
-                        item_key=f"buy-{result_index}",
-                        ticker=tkr,
-                        name=name,
-                        quantity=qty,
-                        price=float(price),
-                        notes=notes,
-                        user_approved=True,
-                        policy_approved=False,
-                    )
-                lines_result.append(
-                    f"  📥 {name}({tkr}) {qty}주 @{price:,.0f}원 = {qty*price:,.0f}원"
-                )
-            except Exception as ex:
-                lines_result.append(
-                    f"  ⚠ {_rec_attr(rec, 'name', '?')} 매수 실패: {ex}"
-                )
-
-    sep = "\n"
-    result_msg = (
-        f"✅ {month_key} 콴텍봇 paper 리밸런싱 완료\n"
-        f"슬롯: {slot_name} ({slot_cap:,.0f}원 / {n_recs}종목)\n\n"
-        + sep.join(lines_result)
-        + "\n\n📊 http://localhost:8080 → 🌐 콴텍봇 탭"
-    )
-    for part in split_for_telegram(result_msg):
+    outcome = await _rx.run_approval(
+        _rx.QUANT,
+        _rebalance_deps(
+            buy=lambda **kw: _paper_buy(_pdb.record_buy, **kw),
+            sell=lambda **kw: _paper_sell(_pdb.record_sell, **kw)),
+        recs=recs, slot=quant_slot, period=month_key,
+        actor_id=uid, source_event_id=update.update_id,
+        notify=query.message.reply_text)
+    for part in split_for_telegram(outcome.message):
         await query.message.reply_text(part, disable_web_page_preview=True)
     _record_decision()
-    _rp.clear_pending(REBALANCE_PENDING_FILE)
-    log.info(f"콴텍봇 paper 리밸런싱 완료 — {len(lines_result)}건, month={month_key}")
+    log.info(f"콴텍봇 paper 리밸런싱 완료 — {len(outcome.lines)}건, month={month_key}")
 
 
 # ─── IPO봇 주간 스캔 잡 + paper 승인 콜백 (v3.30) ───────────────────────────
@@ -4241,12 +4127,7 @@ def _load_ipo_flag() -> dict:
 
 
 def _save_ipo_flag(data: dict) -> None:
-    import json as _json
-
-    REBALANCE_FLAG_DIR.mkdir(parents=True, exist_ok=True)
-    IPO_FLAG_FILE.write_text(
-        _json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    save_json_atomic(IPO_FLAG_FILE, data, indent=2)
 
 
 async def ipo_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4274,13 +4155,8 @@ async def ipo_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         results = await asyncio.to_thread(ipo_scan, days_ahead=30, top_n=20)
     except Exception as e:
         log.exception("ipo_scan 실패")
-        for uid in pending:
-            try:
-                await ctx.bot.send_message(
-                    chat_id=int(uid), text=f"⚠️ IPO봇 스캔 실패: {e}"
-                )
-            except Exception:
-                pass
+        await _broadcast(ctx, f"⚠️ IPO봇 스캔 실패: {e}",
+                         what="IPO 스캔 실패 알림", to=pending)
         return
 
     # v3.55: **수집 0건과 'A등급 없음'을 구분한다.**
@@ -4293,16 +4169,13 @@ async def ipo_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         streak = len(zero_weeks)
         log.warning("IPO봇: 일정 수집 0건 (연속 %d주) — 데이터 소스 점검 필요", streak)
         if streak >= 2:      # 한 주는 정말 일정이 없을 수 있다
-            for uid in pending:
-                try:
-                    await ctx.bot.send_message(
-                        chat_id=int(uid),
-                        text=(f"⚠️ IPO봇: 공모 일정 수집이 {streak}주 연속 0건입니다.\n"
-                              f"청약 일정이 정말 없을 수도 있지만, KIND·38커뮤니케이션 "
-                              f"수집이 막혔을 가능성이 큽니다.\n"
-                              f"점검: python3 scripts/ipo_bot.py scan"))
-                except Exception:
-                    pass
+            await _broadcast(
+                ctx,
+                (f"⚠️ IPO봇: 공모 일정 수집이 {streak}주 연속 0건입니다.\n"
+                 f"청약 일정이 정말 없을 수도 있지만, KIND·38커뮤니케이션 "
+                 f"수집이 막혔을 가능성이 큽니다.\n"
+                 f"점검: python3 scripts/ipo_bot.py scan"),
+                what="IPO 수집 0건 알림", to=pending)
         for uid in pending:
             pushed.add(uid)
         flag[week_key] = sorted(pushed)
@@ -4348,18 +4221,15 @@ async def ipo_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         log.warning("IPO봇: 후보 %d건 전원 등급 산출불가 (연속 %d주) — 미확보 요소: %s",
                     diag["n"], streak, ", ".join(gaps) or "?")
         if streak >= 2:
-            for uid in pending:
-                try:
-                    await ctx.bot.send_message(
-                        chat_id=int(uid),
-                        text=(f"⚠️ IPO봇: 후보 {diag['n']}건이 {streak}주 연속 "
-                              f"**전원 등급 산출불가**입니다.\n"
-                              f"수집은 되고 있으나 채점 입력이 없어 판단을 못 하는 "
-                              f"상태입니다 (매력 없음이 아닙니다).\n"
-                              f"미확보 요소: {', '.join(gaps) or '확인 필요'}\n"
-                              f"점검: python3 scripts/ipo_bot.py scan"))
-                except Exception:
-                    pass
+            await _broadcast(
+                ctx,
+                (f"⚠️ IPO봇: 후보 {diag['n']}건이 {streak}주 연속 "
+                 f"**전원 등급 산출불가**입니다.\n"
+                 f"수집은 되고 있으나 채점 입력이 없어 판단을 못 하는 "
+                 f"상태입니다 (매력 없음이 아닙니다).\n"
+                 f"미확보 요소: {', '.join(gaps) or '확인 필요'}\n"
+                 f"점검: python3 scripts/ipo_bot.py scan"),
+                what="IPO 등급 산출불가 알림", to=pending)
         for uid in pending:
             pushed.add(uid)
         flag[week_key] = sorted(pushed)
@@ -4388,12 +4258,8 @@ async def ipo_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             lines.append("※ 경쟁률·확정가가 없어 판단 근거가 얇습니다. "
                          "수요예측 종료 후 확정등급으로 다시 올라옵니다.")
             text = "\n".join(lines)
-            for uid in pending:
-                try:
-                    await ctx.bot.send_message(chat_id=int(uid), text=text,
-                                               disable_web_page_preview=True)
-                except Exception:
-                    log.warning("IPO 사전 후보 발송 실패 uid=%s", uid, exc_info=True)
+            await _broadcast(ctx, text, what="IPO 사전 후보", to=pending,
+                             disable_web_page_preview=True)
             log.info("IPO봇: 사전등급 후보 %d건 안내 (구독 없음)", len(diag["preview"]))
         else:
             log.info("IPO봇: 후보 %d건이나 A등급 이상 없음 (등급: %s) — 알림 생략",
@@ -4435,13 +4301,15 @@ async def ipo_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                     ]
                 ]
             )
-            await ctx.bot.send_message(
-                chat_id=int(uid),
-                text=scan_text + "\n\n📌 IPO 슬롯(20%)에 paper 구독 신청하시겠습니까?",
-                reply_markup=kb,
+            sent = await _tg.send_text(
+                ctx.bot, int(uid),
+                scan_text + "\n\n📌 IPO 슬롯(20%)에 paper 구독 신청하시겠습니까?",
+                reply_markup=kb, what="IPO 주간 스캔", logger=log,
                 disable_web_page_preview=True,
             )
-            _PENDING_IPO[uid] = hot
+            if not sent.ok:
+                raise RuntimeError("전송 실패")      # 이번 주 "보냄"으로 남기지 않는다
+            _pending_put("ipo", uid, week_key, hot)
             pushed.add(uid)
             log.info(f"  → user_id={uid} IPO 알림 완료 ({len(hot)}종목)")
         except Exception as e:
@@ -4454,60 +4322,36 @@ async def ipo_weekly_scan_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     _save_ipo_flag(flag)
 
 
+@_authorized_cb("ipo_paper")
 async def handle_ipo_paper_callback(
     update: Update, ctx: ContextTypes.DEFAULT_TYPE
 ) -> None:
     """IPO InlineKeyboard 승인/거부 → paper_db ipo_upsert 기록."""
     query = update.callback_query
-    await query.answer()
-    if not query.data or not query.data.startswith("ipo_paper:"):
+    cb = _guard.parse_owned(query.data, "ipo_paper")
+    if cb is None:
         return
-    parts = query.data.split(":")
-    if len(parts) < 4:
-        return
-    cb_action = parts[1]
-    uid = int(parts[2])
-    week_key = parts[3]
+    cb_action, uid, week_key = cb.action, cb.uid, cb.period
 
-    if update.effective_user.id != uid:
+    if _guard.user_id(update) != uid:
         await query.message.reply_text("다른 사용자의 버튼입니다.")
         return
 
     if cb_action == "skip":
-        _PENDING_IPO.pop(uid, None)
-        await query.edit_message_reply_markup(reply_markup=None)
+        _pending_drop("ipo", uid, week_key)
+        await _remove_buttons(query)
         await query.message.reply_text(f"⏭ {week_key} IPO 구독 건너뜁니다.")
         log.info(f"IPO paper 거부 — user={uid}, week={week_key}")
         return
 
-    hot = _PENDING_IPO.pop(uid, [])
-    await query.edit_message_reply_markup(reply_markup=None)
-
-    if not hot:
-        await query.message.reply_text(
-            "저장된 IPO 스캔 결과가 없습니다. 봇이 재시작됐거나 이미 처리됐습니다."
-        )
-        return
-
     # IPO 슬롯 자본금으로 균등 배분
-    try:
-        slots = _pdb.list_slots()
-        ipo_slot = next(
-            (
-                s
-                for s in slots
-                if "IPO" in s.get("name", "") or "ipo" in s.get("name", "").lower()
-            ),
-            None,
-        )
-        if not ipo_slot and len(slots) >= 3:
-            ipo_slot = slots[2]
-        elif not ipo_slot:
-            ipo_slot = slots[-1]
-        slot_cap = ipo_slot.get("current_capital", 0) if ipo_slot else 0
-    except Exception as e:
-        await query.message.reply_text(f"슬롯 조회 실패: {e}")
+    claimed = await _claim_approval(
+        update, cb, kind="ipo", slot_keyword="IPO", list_slots=_pdb.list_slots,
+        none_text="저장된 IPO 스캔 결과가 없습니다. 봇이 재시작됐거나 이미 처리됐습니다.")
+    if claimed is None:
         return
+    hot, ipo_slot = claimed
+    slot_cap = ipo_slot.get("current_capital", 0)
 
     alloc_per = slot_cap / len(hot) if hot else 0
     lines_result = []
@@ -4534,7 +4378,8 @@ async def handle_ipo_paper_callback(
             "competition_rate": r.get("competition_rate"),
         }
         try:
-            rec = _pdb.ipo_upsert(
+            rec = await asyncio.to_thread(
+                _pdb.ipo_upsert,
                 name=name,
                 sub_start=sub_start,
                 sub_end=sub_end,
@@ -4566,11 +4411,10 @@ async def handle_ipo_paper_callback(
     log.info(f"IPO paper 완료 — {len(lines_result)}건, week={week_key}")
 
 
+@_authorized_cmd("/test_ipo")
 async def cmd_test_ipo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """/test_ipo — IPO봇 스캔 즉시 강제 실행 (요일·시간 체크 없이)."""
     uid = update.effective_user.id
-    if uid not in ALLOWED_IDS:
-        return
     await update.message.reply_text("⏳ IPO봇 스캔 중...")
     try:
         results = await asyncio.to_thread(ipo_scan, days_ahead=30, top_n=20)
@@ -4606,7 +4450,7 @@ async def cmd_test_ipo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     from datetime import datetime as _dt
 
     week_key = _dt.now().strftime("%Y-W%W") + "-test"
-    _PENDING_IPO[uid] = hot
+    _pending_put("ipo", uid, week_key, hot)
 
     kb = InlineKeyboardMarkup(
         [
@@ -4629,44 +4473,68 @@ async def cmd_test_ipo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     log.info(f"/test_ipo — user={uid}, hot={len(hot)}")
 
 
+def _record_quant_phase(phase) -> None:
+    """월별 국면 실측 캐시 축적(상관 분석·탭 C용, v3.45)."""
+    if not phase:
+        return
+    try:
+        import trade_analytics as _ta
+
+        _ta.record_phase_month(phase)
+    except Exception:
+        # v3.63 — 조용히 삼키지 않는다. **탭 C(국면 판단 정확도)는 이 캐시가
+        # 쌓여야만 측정된다.** 실패가 숨으면 몇 달 뒤에야 "캐시가 안 쌓였다"를 안다.
+        log.warning("국면 캐시 기록 실패 — 탭 C 측정이 밀립니다", exc_info=True)
+
+
+def _quant_executable(bundle) -> tuple[bool, str]:
+    """이 추천으로 **실행 버튼을 붙여도 되는가** (순수) → (가능, 사유).
+
+    커버리지가 모자라면 z-score가 살아남은 종목만으로 계산된 것이고, 보유 종목이
+    시세를 못 얻어 점수가 없으면 승인 시점에 **탈락으로 읽혀 팔린다.** 둘 다 추천
+    글은 보여 주되 실행은 막는다.
+    """
+    import quant_bot as _qb
+
+    if not bundle.recs:
+        return False, bundle.error or "추천 종목이 없습니다"
+    held_unscored = list((bundle.coverage or {}).get("held_unscored") or [])
+    if held_unscored:
+        return False, ("보유 종목 " + ", ".join(map(str, held_unscored[:5]))
+                       + "의 점수를 내지 못했습니다(시세 미확보) — 탈락과 구분할 수 없습니다")
+    if not bundle.ok:
+        problems = _qb.coverage_problems(bundle.coverage)
+        return False, " · ".join(problems) if problems else "커버리지 부족"
+    return True, ""
+
+
 # ─── 강제 실행 커맨드 (v3.30 개발용) ─────────────────────────────────────────
 
 
+@_authorized_cmd("/test_quant")
 async def cmd_test_quant(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """/test_quant — 월간 리밸런싱 즉시 강제 실행 (요일·날짜 체크 없이)."""
     uid = update.effective_user.id
-    if uid not in ALLOWED_IDS:
-        return
     await update.message.reply_text("⏳ 콴텍봇 스캔 중... (수 분 소요)")
     try:
-        text, _ = await _run_quant(quant_run, "recommend")
-        snap = await _run_quant(quant_snapshot)
-        phase = snap.consensus_phase if snap else None
-        if phase:  # v3.45 — 월별 국면 실측 캐시 축적(상관 분석용)
-            try:
-                import trade_analytics as _ta
-
-                _ta.record_phase_month(phase)
-            except Exception:
-                # v3.63 — 조용히 삼키지 않는다. **탭 C(국면 판단 정확도)는 이
-                # 캐시가 쌓여야만 측정된다.** 실패가 숨으면 몇 달 뒤에야
-                # "캐시가 안 쌓였다"를 알게 된다.
-                log.warning("국면 캐시 기록 실패 — 탭 C 측정이 밀립니다",
-                            exc_info=True)
+        # 월간 잡과 같은 한 번의 계산 — 글과 실행 목록이 같은 결과에서 나온다.
         # 강제 실행도 콴텍봇의 판단이다 — 같은 날은 원장에서 한 줄로 합쳐진다.
-        recs = (await _run_quant(quant_recommend, phase, log_path=_bot_signal_path())
-                if phase else [])
+        bundle = await _run_quant(quant_recommend_bundle, log_path=_bot_signal_path())
     except Exception as e:
         await update.message.reply_text(f"❌ 콴텍봇 실패: {str(e) or type(e).__name__}")
         log.exception("test_quant 실패")
         return
+    text, recs = bundle.text, list(bundle.recs or [])
+    _record_quant_phase(bundle.phase)
+    if not bundle.ok:
+        text += "\n\n⚠️ 커버리지 미달 — 시험용 추천입니다: " + (
+            _quant_executable(bundle)[1] or "커버리지 부족")
 
     header = "🧪 [테스트] 콴텍봇 추천\n\n"
-    _PENDING_REBALANCE[uid] = recs
     from datetime import datetime as _dt
 
     month_key = _dt.now().strftime("%Y-%m")
-    _PENDING_REBALANCE_MONTH[uid] = month_key
+    _pending_put("quant", uid, month_key, recs)
 
     kb = InlineKeyboardMarkup(
         [
@@ -4693,11 +4561,10 @@ async def cmd_test_quant(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     log.info(f"/test_quant — user={uid}, {len(recs)}종목 대기")
 
 
+@_authorized_cmd("/test_kium")
 async def cmd_test_kium(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """/test_kium — 주간 키움봇 스캔 즉시 강제 실행."""
     uid = update.effective_user.id
-    if uid not in ALLOWED_IDS:
-        return
     await update.message.reply_text("⏳ 키움봇 스캔 중... (수 분 소요)")
     try:
         results = await asyncio.to_thread(kium_scan, market="KOSPI200", top_n=8)
@@ -4713,10 +4580,9 @@ async def cmd_test_kium(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     from datetime import datetime as _dt
 
     week_key = _dt.now().strftime("%Y-W%W") + "-test"
-    _PENDING_KIUM[uid] = results
-    _PENDING_KIUM_WEEK[uid] = week_key
+    _pending_put("kium", uid, week_key, results)
 
-    lines = [f"🧪 [테스트] 키움봇 스캔\n"]
+    lines = ["🧪 [테스트] 키움봇 스캔\n"]
     for i, r in enumerate(results, 1):
         price_str = (
             f"{r.get('current_price', 0):,.0f}원" if r.get("current_price") else "-"
@@ -4752,7 +4618,180 @@ async def cmd_test_kium(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 # ─── main ────────────────────────────────────────────
 
 
+async def _on_error(update, ctx) -> None:
+    """어느 핸들러·잡에서든 잡히지 않은 예외를 **트레이스백과 함께** 남긴다.
+
+    메시지 본문은 적지 않는다(개인 데이터) — 어떤 업데이트였는지만 남긴다.
+    """
+    err = getattr(ctx, "error", None)
+    log.error("처리되지 않은 예외 (%s): %r", _guard.describe(update), err,
+              exc_info=err if isinstance(err, BaseException) else None)
+
+
+def _register_jobs(job_queue) -> None:
+    """반복 잡을 전부 등록한다. 잡 이름은 `_JOB_DESCRIPTIONS`의 키와 같아야 한다.
+
+    **모든 잡에 `job_kwargs`를 명시한다(2026-11-12).** 콴텍·키움·IPO 잡은 빠져 있어
+    APScheduler 기본값(misfire_grace_time 1초)으로 돌았다. 이벤트 루프가 1초만
+    밀려도 그 회차가 버려지는데, 이 셋은 주기가 6~24시간이라 한 번 버려지면 다음
+    검사가 한참 뒤다. 셋 다 자체 멱등 플래그가 있으므로 늦게라도 도는 편이 맞다.
+    """
+    job_queue.run_repeating(
+        notify_due_events,
+        interval=NOTIFY_INTERVAL_SEC,
+        first=10,  # 봇 시작 10초 후 첫 스캔
+        name="schedule_notifier",
+        job_kwargs={
+            # 이전 실행이 아직 돌고 있으면 새 실행 건너뜀 (APScheduler 경고 방지)
+            "max_instances": 1,
+            # interval 내에 놓친 trigger는 하나로 합산 (중복 누적 방지)
+            "coalesce": True,
+            # 놓친 trigger는 최대 30초 이내까지만 즉시 실행, 초과 시 폐기
+            "misfire_grace_time": 30,
+        },
+    )
+    log.info(f"🔔 일정 알림 스케줄러 등록 (interval={NOTIFY_INTERVAL_SEC}s)")
+    # v3.23 — 콴텍봇 월간 리밸런싱 (24h 주기 검사 → 첫 영업일 09:30 푸시 + 멱등)
+    job_queue.run_repeating(
+        quant_monthly_rebalance,
+        interval=REBALANCE_CHECK_INTERVAL_SEC,
+        first=60,  # 봇 시작 60초 후 첫 검사 (시동 안정성)
+        name="quant_rebalance",
+        job_kwargs={"max_instances": 1, "coalesce": True,
+                    "misfire_grace_time": 21600},
+    )
+    log.info(
+        f"💼 콴텍봇 월간 리밸런싱 스케줄러 등록 "
+        f"(매일 1회 검사 → 첫 영업일 {REBALANCE_HOUR:02d}:{REBALANCE_MINUTE:02d} 푸시)"
+    )
+    # v3.29 — 키움봇 주간 스캔 (6h 검사 → 매주 월 09:05 푸시)
+    job_queue.run_repeating(
+        kium_weekly_scan_job,
+        interval=KIUM_CHECK_INTERVAL_SEC,
+        first=90,
+        name="kium_weekly_scan",
+        job_kwargs={"max_instances": 1, "coalesce": True,
+                    "misfire_grace_time": 10800},
+    )
+    log.info("📊 키움봇 주간 스캔 스케줄러 등록 (6h 주기 → 매주 월 09:05 푸시)")
+    # v3.30 — IPO봇 주간 스캔 (6h 검사 → 매주 월 09:10 A등급↑ 푸시)
+    job_queue.run_repeating(
+        ipo_weekly_scan_job,
+        interval=IPO_CHECK_INTERVAL_SEC,
+        first=120,
+        name="ipo_weekly_scan",
+        job_kwargs={"max_instances": 1, "coalesce": True,
+                    "misfire_grace_time": 10800},
+    )
+    log.info(
+        "📋 IPO봇 주간 스캔 스케줄러 등록 (6h 주기 → 매주 월 09:10 A등급↑ 푸시)"
+    )
+    # v3.31/v3.44 — 장 중 실시간 손절·익절 모니터 (5분 간격, 장외 시간 자동 스킵)
+    job_queue.run_repeating(
+        intraday_monitor_job,
+        interval=INTRADAY_MONITOR_INTERVAL_SEC,
+        first=180,
+        name="intraday_monitor",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 60},
+    )
+    log.info(
+        f"🔍 장 중 손절·익절 모니터 등록 ({INTRADAY_MONITOR_INTERVAL_SEC//60}분 간격 "
+        "· 네이버 실시간+pykrx 폴백 · 평일 09:05~15:30 동작)"
+    )
+    # v3.62 — 대리 지표 시계열 적재 (가중치는 정하지 않는다 — 원자료만)
+    job_queue.run_repeating(
+        indicator_log_job,
+        interval=INDICATOR_LOG_INTERVAL_SEC,
+        first=660,
+        name="indicator_log",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 600},
+    )
+    log.info(f"📉 지표 시계열 적재 등록 (평일 {INDICATOR_LOG_HOUR}시 이후 "
+             f"하루 1회 · 미확보도 기록)")
+
+    # v3.61 — IPO 상장일 결과 정산 (배정수량 없이도 수익률은 잰다)
+    job_queue.run_repeating(
+        ipo_settle_job,
+        interval=IPO_SETTLE_INTERVAL_SEC,
+        first=540,
+        name="ipo_settle",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 600},
+    )
+    log.info("🏁 IPO 상장 결과 정산 등록 "
+             f"({IPO_SETTLE_INTERVAL_SEC // 3600}시간 간격 · 전략은 wiki에서 읽음)")
+
+    # v3.60 — 목표 주식 비중 추종 점검 (콴텍·키움 · 상태가 바뀔 때만 알림)
+    job_queue.run_repeating(
+        equity_drift_job,
+        interval=EQUITY_DRIFT_INTERVAL_SEC,
+        first=420,
+        name="equity_drift",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 300},
+    )
+    log.info("⚖️ 목표 주식 비중 점검 등록 "
+             f"({EQUITY_DRIFT_INTERVAL_SEC // 3600}시간 간격 · "
+             f"{'·'.join(EQUITY_DRIFT_SLOTS)} · 강제 매도 없음)")
+
+    # v3.57 — IPO 슬롯 유휴 자본 파킹 (평일 09:30~15:00)
+    job_queue.run_repeating(
+        idle_cash_job,
+        interval=IDLE_CASH_INTERVAL_SEC,
+        first=300,
+        name="idle_cash",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 120},
+    )
+    log.info("💤 유휴 자본 파킹 등록 (IPO 슬롯 · 평일 09:30~15:00 · "
+             f"{idle_cash.PARK_NAME})")
+
+    # v3.40 — 기술적 신호 봇 (1시간 간격 · 평일 09:00~15:30 · 워치리스트 1시간봉)
+    job_queue.run_repeating(
+        technical_signal_job,
+        interval=SIGNAL_CHECK_INTERVAL_SEC,
+        first=240,
+        name="technical_signal",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 60},
+    )
+    log.info("📡 기술적 신호 봇 등록 (1시간 간격 · 평일 09:00~15:30 · 멱등)")
+    # v3.64 — 시장 급락 긴급 대응 (30분 간격 · 상태 변화 시에만 알림)
+    job_queue.run_repeating(
+        emergency_job,
+        interval=EMERGENCY_INTERVAL_SEC,
+        first=180,
+        name="emergency_response",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 120},
+    )
+    log.info("🚨 급락 긴급 대응 등록 "
+             "(VKOSPI p90 · 코스피 5일 p1 — 매도 없음, 신규 매수만 차단)")
+
+    # v3.64 — VKOSPI 임계값 분기 재측정 (하루 1회 검사 · 90일마다 실제 재측정)
+    job_queue.run_repeating(
+        vkospi_threshold_review_job,
+        interval=VKOSPI_REVIEW_INTERVAL_SEC,
+        first=600,
+        name="vkospi_threshold_review",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 300},
+    )
+    log.info("📉 VKOSPI 임계값 분기 재측정 등록 "
+             "(승인형 — 자동 갱신은 실측으로 기각)")
+
+    # v3.43 — 봇작업 예약 디스패처: 60초마다 due 검사 → 실제 봇 실행·전송
+    job_queue.run_repeating(
+        action_dispatch_job,
+        interval=60,
+        first=30,
+        name="action_dispatch",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 55},
+    )
+    log.info("⏰ 봇작업 예약 디스패처 등록 (60초 검사 → 자연어로 등록한 작업 실행)")
+
+
 def main() -> None:
+    global TOKEN, ALLOWED_IDS
+    _configure_logging()
+    try:
+        TOKEN, ALLOWED_IDS = load_config()
+    except ConfigError as exc:
+        sys.exit(f"❌ {exc}")
     _start_private_write_runtime()
     log.info(f"🤖 텔레그램 봇 시작 (허용 사용자: {len(ALLOWED_IDS)}명)")
     log.info(f"   마스터: {MASTER_MODEL} (라우팅)")
@@ -4763,6 +4802,9 @@ def main() -> None:
     RAW_INBOX.mkdir(parents=True, exist_ok=True)
 
     app = Application.builder().token(TOKEN).build()
+    # 2026-11-12 — 전에는 등록된 오류 핸들러가 없었다. 핸들러·잡에서 새어 나온 예외가
+    # PTB 기본 로그("No error handlers are registered") 한 줄로만 남았다.
+    app.add_error_handler(_on_error)
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -4812,149 +4854,8 @@ def main() -> None:
 
     # 일정 알림 스케줄러 (v3.6) — JobQueue가 없으면 안전 스킵
     if app.job_queue is not None:
-        app.job_queue.run_repeating(
-            notify_due_events,
-            interval=NOTIFY_INTERVAL_SEC,
-            first=10,  # 봇 시작 10초 후 첫 스캔
-            name="schedule_notifier",
-            job_kwargs={
-                # 이전 실행이 아직 돌고 있으면 새 실행 건너뜀 (APScheduler 경고 방지)
-                "max_instances": 1,
-                # interval 내에 놓친 trigger는 하나로 합산 (중복 누적 방지)
-                "coalesce": True,
-                # 놓친 trigger는 최대 30초 이내까지만 즉시 실행, 초과 시 폐기
-                "misfire_grace_time": 30,
-            },
-        )
-        log.info(f"🔔 일정 알림 스케줄러 등록 (interval={NOTIFY_INTERVAL_SEC}s)")
-        # v3.23 — 콴텍봇 월간 리밸런싱 (24h 주기 검사 → 첫 영업일 09:30 푸시 + 멱등)
-        app.job_queue.run_repeating(
-            quant_monthly_rebalance,
-            interval=REBALANCE_CHECK_INTERVAL_SEC,
-            first=60,  # 봇 시작 60초 후 첫 검사 (시동 안정성)
-            name="quant_rebalance",
-        )
-        log.info(
-            f"💼 콴텍봇 월간 리밸런싱 스케줄러 등록 "
-            f"(매일 1회 검사 → 첫 영업일 {REBALANCE_HOUR:02d}:{REBALANCE_MINUTE:02d} 푸시)"
-        )
-        # v3.29 — 키움봇 주간 스캔 (6h 검사 → 매주 월 09:05 푸시)
-        app.job_queue.run_repeating(
-            kium_weekly_scan_job,
-            interval=KIUM_CHECK_INTERVAL_SEC,
-            first=90,
-            name="kium_weekly_scan",
-        )
-        log.info("📊 키움봇 주간 스캔 스케줄러 등록 (6h 주기 → 매주 월 09:05 푸시)")
-        # v3.30 — IPO봇 주간 스캔 (6h 검사 → 매주 월 09:10 A등급↑ 푸시)
-        app.job_queue.run_repeating(
-            ipo_weekly_scan_job,
-            interval=IPO_CHECK_INTERVAL_SEC,
-            first=120,
-            name="ipo_weekly_scan",
-        )
-        log.info(
-            "📋 IPO봇 주간 스캔 스케줄러 등록 (6h 주기 → 매주 월 09:10 A등급↑ 푸시)"
-        )
-        # v3.31/v3.44 — 장 중 실시간 손절·익절 모니터 (5분 간격, 장외 시간 자동 스킵)
-        app.job_queue.run_repeating(
-            intraday_monitor_job,
-            interval=INTRADAY_MONITOR_INTERVAL_SEC,
-            first=180,
-            name="intraday_monitor",
-            job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 60},
-        )
-        log.info(
-            f"🔍 장 중 손절·익절 모니터 등록 ({INTRADAY_MONITOR_INTERVAL_SEC//60}분 간격 "
-            "· 네이버 실시간+pykrx 폴백 · 평일 09:05~15:30 동작)"
-        )
-        # v3.62 — 대리 지표 시계열 적재 (가중치는 정하지 않는다 — 원자료만)
-        app.job_queue.run_repeating(
-            indicator_log_job,
-            interval=INDICATOR_LOG_INTERVAL_SEC,
-            first=660,
-            name="indicator_log",
-            job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 600},
-        )
-        log.info(f"📉 지표 시계열 적재 등록 (평일 {INDICATOR_LOG_HOUR}시 이후 "
-                 f"하루 1회 · 미확보도 기록)")
-
-        # v3.61 — IPO 상장일 결과 정산 (배정수량 없이도 수익률은 잰다)
-        app.job_queue.run_repeating(
-            ipo_settle_job,
-            interval=IPO_SETTLE_INTERVAL_SEC,
-            first=540,
-            name="ipo_settle",
-            job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 600},
-        )
-        log.info("🏁 IPO 상장 결과 정산 등록 "
-                 f"({IPO_SETTLE_INTERVAL_SEC // 3600}시간 간격 · 전략은 wiki에서 읽음)")
-
-        # v3.60 — 목표 주식 비중 추종 점검 (콴텍·키움 · 상태가 바뀔 때만 알림)
-        app.job_queue.run_repeating(
-            equity_drift_job,
-            interval=EQUITY_DRIFT_INTERVAL_SEC,
-            first=420,
-            name="equity_drift",
-            job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 300},
-        )
-        log.info("⚖️ 목표 주식 비중 점검 등록 "
-                 f"({EQUITY_DRIFT_INTERVAL_SEC // 3600}시간 간격 · "
-                 f"{'·'.join(EQUITY_DRIFT_SLOTS)} · 강제 매도 없음)")
-
-        # v3.57 — IPO 슬롯 유휴 자본 파킹 (평일 09:30~15:00)
-        app.job_queue.run_repeating(
-            idle_cash_job,
-            interval=IDLE_CASH_INTERVAL_SEC,
-            first=300,
-            name="idle_cash",
-            job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 120},
-        )
-        log.info("💤 유휴 자본 파킹 등록 (IPO 슬롯 · 평일 09:30~15:00 · "
-                 f"{idle_cash.PARK_NAME})")
-
-        # v3.40 — 기술적 신호 봇 (1시간 간격 · 평일 09:00~15:30 · 워치리스트 1시간봉)
-        app.job_queue.run_repeating(
-            technical_signal_job,
-            interval=SIGNAL_CHECK_INTERVAL_SEC,
-            first=240,
-            name="technical_signal",
-            job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 60},
-        )
-        log.info("📡 기술적 신호 봇 등록 (1시간 간격 · 평일 09:00~15:30 · 멱등)")
-        # v3.64 — 시장 급락 긴급 대응 (30분 간격 · 상태 변화 시에만 알림)
-        app.job_queue.run_repeating(
-            emergency_job,
-            interval=EMERGENCY_INTERVAL_SEC,
-            first=180,
-            name="emergency_response",
-            job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 120},
-        )
-        log.info("🚨 급락 긴급 대응 등록 "
-                 "(VKOSPI p90 · 코스피 5일 p1 — 매도 없음, 신규 매수만 차단)")
-
-        # v3.64 — VKOSPI 임계값 분기 재측정 (하루 1회 검사 · 90일마다 실제 재측정)
-        app.job_queue.run_repeating(
-            vkospi_threshold_review_job,
-            interval=VKOSPI_REVIEW_INTERVAL_SEC,
-            first=600,
-            name="vkospi_threshold_review",
-            job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 300},
-        )
-        log.info("📉 VKOSPI 임계값 분기 재측정 등록 "
-                 "(승인형 — 자동 갱신은 실측으로 기각)")
-
-        # v3.43 — 봇작업 예약 디스패처: 60초마다 due 검사 → 실제 봇 실행·전송
-        _seed_default_schedules()
-        app.job_queue.run_repeating(
-            action_dispatch_job,
-            interval=60,
-            first=30,
-            name="action_dispatch",
-            job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 55},
-        )
-        log.info("⏰ 봇작업 예약 디스패처 등록 (60초 검사 → 자연어로 등록한 작업 실행)")
-
+        _seed_default_schedules()      # v3.43 — 예약작업이 비어 있으면 기본값
+        _register_jobs(app.job_queue)
     else:
         log.warning(
             "⚠️ JobQueue 없음 — 일정 알림 비활성. PTB[job-queue] extra 설치 필요"

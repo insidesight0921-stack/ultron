@@ -78,31 +78,33 @@ CONDITIONS: dict[str, Callable[[dict], bool]] = {
 }
 
 
-# ─── 조건 심사 결과 (2026-08-31 재측정) ──────────────
+# ─── 조건 심사 결과 (2026-11-12 재측정) ──────────────
 #
-# 로컬 일봉 캐시 **199종목 × 291일**, 거래비용 0.3%p 차감.
+# 로컬 일봉 캐시 **204종목 × 중앙 288일**(~2026-11-11), 거래비용 0.3%p 차감.
+# 다시 재려면: `python scripts/entry_backtest.py --review` (네트워크 없음).
 #
-# **2026-08-29자 표는 폐기했다.** 그때는 `price_sanity.load_series`가 최신 캐시
-# 파일을 못 읽어 종목당 일봉이 대폭 잘려 있었다(탭 E 커버리지 18%가 같은 원인).
-# 가격이 바뀌었으니 조건 성적도 전부 다시 쟀다.
-#
-#   percentile  진입 빈도만 같고 시점은 무작위인 기준선 대비 백분위(95 미만 = 우연)
+#   percentile  **과거 가격에 정보가 없는 세계**(날짜 순서를 섞은 대리 시세)에서 같은
+#               조건이 낸 성적 대비 백분위. 95 미만 = 우연으로 설명되는 범위
+#   baseline    그 세계에서의 평균 성적 — **조건마다 다르다**(아래 참고)
 #   bootstrap   종목 리샘플링 100회에서 1위를 지킨 비율
 #   halves      **전·후반 각각의 초과수익**(구간별 기준선 대비)
 #   half_pct    전·후반 각각의 백분위
 #
-# **`halves`를 원수익에서 초과수익으로 바꿨다.** 이전 표는 전후반 원수익을 비교해
-# "신고가돌파 +1.24% → +1.27%, 안정적"이라고 읽었다. 그런데 같은 구간에서
-# **아무 때나 사는 기준선도 +2.87% → +0.67%로 떨어졌다.** 시장이 내려간 것을
-# 조건의 안정성으로 오독한 것이다. 구간별 기준선과 대조하면 이렇게 나온다.
+# **2026-08-31자 표는 폐기했다 — 검사가 고장나 있었다.** 그 표의 백분위는 "봉마다
+# 확률 p로 진입"하는 난수 기준선으로 쟀는데, 엣지가 전혀 없는 합성 시세에서도
+# 58~67%의 확률로 ≥95 또는 ≤5가 나오는 검사였다(`permuted_baselines` 설명 참고).
+# 그 표가 "보류"로 남겼던 두 조건은 이렇게 바뀐다.
 #
-#     신고가돌파  전반 −0.46%p (백분위 0)  ·  후반 +0.69%p (백분위 100)
+#     신고가돌파  백분위 100 → **70**   (우연 범위)
+#     역추세      백분위 100 → **8**    (우연 범위, 오히려 아래쪽)
 #
-# 부호가 뒤집힌다. 전체 기간 백분위 100은 **후반 하나가 만든 값**이었다.
-# 음성 대조인 `베이스라인(무조건)`은 전·후반 모두 백분위 50 — 검사 자체는 정상이다.
+# 역추세가 가장 크게 뒤집힌 이유는 `baseline`에 있다. 정보가 없는 세계에서도
+# 역추세는 건당 **+0.88%**를 낸다 — 60일선 아래에서 사면 오를 때 신호가 꺼지고
+# 내릴 때 계속 켜져 있어, 진입당 평균이 저절로 올라가기 때문이다(선택 편향).
+# 예전 기준선(+1.24%, 조건과 무관한 값)은 이 편향을 조건의 실력으로 읽었다.
 #
-# **결과: 두 구간을 모두 통과한 조건이 없다. '관찰' 등급은 비어 있다.**
-# 신고가돌파와 역추세는 전체 기간만 통과했으므로 보류다.
+# **결과: 전체 기간을 통과한 조건이 없다. '관찰'도 '보류'도 비어 있다.**
+# 과낙폭반등·하락나이프는 정보가 없는 세계보다도 나쁘다(백분위 0·4).
 #
 # 실거래로 검증하려면 표본이 훨씬 필요하다 — 운영 DB 완결 63건·표준편차
 # 15.90%p 기준, 조건 8종을 놓고 2%p 차이를 가리려면 본페로니 보정 후 **809건**,
@@ -111,27 +113,29 @@ CONDITIONS: dict[str, Callable[[dict], bool]] = {
 #
 # 조건 정의나 기간이 바뀌면 다시 재고, 이 표도 같이 고친다.
 CONDITION_REVIEW = {
-    "신고가돌파":   {"status": "보류", "percentile": 100, "bootstrap": 59.0,
-                     "actual": 0.0179, "baseline": 0.0125,
-                     "halves": (-0.0046, 0.0069), "half_pct": (0, 100)},
-    "역추세":       {"status": "보류", "percentile": 100, "bootstrap": 20.0,
-                     "actual": 0.0154, "baseline": 0.0124,
-                     "halves": (0.0166, 0.0002), "half_pct": (100, 56)},
-    "정배열":       {"status": "기각", "percentile": 94, "bootstrap": 1.0,
-                     "actual": 0.0139, "baseline": 0.0126,
-                     "halves": (-0.0050, 0.0013), "half_pct": (0, 94)},
-    "추세위+눌림":  {"status": "기각", "percentile": 90, "bootstrap": 20.0,
-                     "actual": 0.0139, "baseline": 0.0125,
-                     "halves": (-0.0024, -0.0099), "half_pct": (5, 0)},
-    "하락나이프":   {"status": "기각", "percentile": 0, "bootstrap": 0.0,
-                     "actual": 0.0091, "baseline": 0.0125,
-                     "halves": (0.0021, -0.0041), "half_pct": (94, 0)},
+    "신고가돌파":   {"status": "기각", "percentile": 70, "bootstrap": 89.0,
+                     "actual": 0.0075, "baseline": 0.0007,
+                     "halves": (-0.0010, 0.0073), "half_pct": (46, 68)},
+    "정배열":       {"status": "기각", "percentile": 68, "bootstrap": 10.0,
+                     "actual": 0.0043, "baseline": 0.0002,
+                     "halves": (-0.0059, 0.0030), "half_pct": (38, 62)},
+    "추세위+눌림":  {"status": "기각", "percentile": 50, "bootstrap": 1.0,
+                     "actual": -0.0017, "baseline": -0.0011,
+                     "halves": (-0.0088, -0.0108), "half_pct": (34, 25)},
+    "역추세":       {"status": "기각", "percentile": 8, "bootstrap": 0.0,
+                     "actual": -0.0013, "baseline": 0.0088,
+                     "halves": (0.0004, -0.0206), "half_pct": (46, 4)},
+    "하락나이프":   {"status": "기각", "percentile": 4, "bootstrap": 0.0,
+                     "actual": -0.0047, "baseline": 0.0076,
+                     "halves": (-0.0141, -0.0211), "half_pct": (25, 3)},
     "과낙폭반등":   {"status": "기각", "percentile": 0, "bootstrap": 0.0,
-                     "actual": -0.0089, "baseline": 0.0123,
-                     "halves": (0.0012, -0.0265), "half_pct": (82, 0)},
+                     "actual": -0.0184, "baseline": 0.0086,
+                     "halves": (-0.0260, -0.0425), "half_pct": (18, 0)},
 }
-REVIEWED_AT = "2026-08-31"
-REVIEW_SAMPLE = "199종목 × 291일"
+REVIEWED_AT = "2026-11-12"
+REVIEW_SAMPLE = "204종목 × 288일"
+# 백분위가 이 값 이하면 "우연 범위"가 아니라 "정보 없는 세계보다 나쁨"이다.
+WORSE_THAN_CHANCE_PCT = 5
 
 
 def condition_status(name: str) -> str:
@@ -164,9 +168,12 @@ def review_note(name: str) -> str:
     if not r:
         return "미심사"
     if r["status"] == "기각":
-        if r["actual"] < r["baseline"]:
+        # "나쁨"은 **백분위로** 말한다. 평균이 기준선보다 조금 낮다는 것만으로는
+        # 우연 범위 안이다(추세위+눌림: −0.17% vs −0.11%, 백분위 50).
+        if r["percentile"] <= WORSE_THAN_CHANCE_PCT:
             return (f"기각 — 무작위보다 나쁨"
-                    f"({r['actual']*100:+.2f}% vs {r['baseline']*100:+.2f}%)")
+                    f"({r['actual']*100:+.2f}% vs {r['baseline']*100:+.2f}%, "
+                    f"백분위 {r['percentile']})")
         return f"기각 — 우연 범위(백분위 {r['percentile']}, 95 미만)"
     edge = (r["actual"] - r["baseline"]) * 100
     p1, p2 = r.get("half_pct", (0, 0))
@@ -351,66 +358,131 @@ def _returns_at(closes: list[float], entries: list[int], horizon: int,
     return rets
 
 
+def shuffled_days(series_list: list[dict], rng) -> list[dict]:
+    """**날짜 순서만 섞은** 대리 시세(순수) — 과거가 미래를 말해 주지 않는 세계.
+
+    일간 수익률을 **전 종목에 같은 순서로** 다시 늘어놓아 가격 경로를 새로 만든다.
+    그래서 종목별 수익률 분포(평균·변동성)와 **같은 날 함께 움직이는 정도**(횡단면
+    상관)는 그대로이고, 사라지는 것은 시간 순서뿐이다 — 추세·되돌림·이평 위치처럼
+    "지난 가격의 모양"이 앞으로의 수익과 맺는 관계가 전부 끊긴다.
+
+    종목 길이가 다르면 끝(최신 봉)을 맞춘다. 거래량은 그날 수익률과 함께 움직인다.
+    """
+    longest = max((len(s["closes"]) for s in series_list), default=0)
+    order = list(range(max(0, longest - 1)))      # 끝에서 센 일간 수익률의 위치
+    rng.shuffle(order)
+    out = []
+    for s in series_list:
+        closes, volumes = s["closes"], s.get("volumes")
+        n = len(closes)
+        has_vol = bool(volumes) and len(volumes) == n
+        path = [closes[0]] if n else []
+        vols = [volumes[0]] if has_vol else None
+        for j in order:
+            if j >= n - 1:
+                continue                          # 이 종목에는 없는 날
+            prev, cur = closes[n - 2 - j], closes[n - 1 - j]
+            path.append(path[-1] * (cur / prev) if prev > 0 else path[-1])
+            if has_vol:
+                vols.append(volumes[n - 1 - j])
+        out.append(dict(s, closes=path, volumes=vols))
+    return out
+
+
+def permuted_baselines(series_list: list[dict], conditions: dict,
+                       horizon: int = DEFAULT_HORIZON,
+                       arm=DEFAULT_ARM, drop=DEFAULT_DROP,
+                       cost: float = 0.003, trials: int = 200,
+                       seed: int = 20260829) -> dict:
+    """조건별 **무정보 기준선**(순수) — 여러 조건이 같은 대리 시세를 함께 쓴다.
+
+    날짜 순서를 섞은 대리 시세(`shuffled_days`)에 **같은 조건·같은 청산 규칙·같은
+    재진입 금지**를 그대로 돌려, "과거 가격에 정보가 없을 때 이 조건이 내는 성적"의
+    분포를 만든다. 실제 성적이 그 분포의 어디에 있는지가 백분위다.
+
+    **2026-11-12에 두 번 바꿨다.** 처음 구현은 봉마다 확률 p로 진입하는 난수
+    기준선이었다. 엣지가 전혀 없는 합성 데이터(공통 시장 요인 + 잡음)에서도 백분위가
+    **58~67%의 확률로 ≥95 또는 ≤5**에 떨어졌다(정상이면 약 10%). 원인은 셋이다.
+
+      ① p를 `조건 진입수 / 무조건 진입수`로 잡았다 — 포지션 슬롯당 비율을 봉마다의
+         확률로 써서, 재진입 금지 때문에 기준선이 실제보다 1.7~4.6배 자주 진입했다.
+      ② 종목마다 독립인 난수라 같은 날 함께 걸리는 군집이 사라졌다. ①과 함께
+         귀무분포를 좁혔다.
+      ③ **진입 수가 결과에 달려 있다.** `역추세`(60일선 아래)는 사서 오르면 신호가
+         꺼지고 내리면 계속 켜져 있다 — 나쁜 결과 뒤에 표본을 더 뽑는 셈이라 진입당
+         평균이 저절로 올라간다. `정배열`은 반대로 내려간다. 조건에 정보가 없어도
+         생기는 **선택 편향**이고, 종목이 많아질수록 더 또렷해진다.
+
+    ①②만 고친 회전 검정(신호열을 시간축으로 돌리기)도 재 봤는데 ③이 남았다 —
+    역추세 ≥95가 30%, 정배열 ≤5가 32%. 기준선 쪽 신호는 자기가 짝지어진 결과에
+    달려 있지 않기 때문이다. 그래서 **신호를 옮기지 않고 세계를 바꾼다**: 대리 시세
+    위에서 실제 조건을 돌리면 기준선도 ③을 똑같이 겪는다. 귀무가설("수익률의 시간
+    순서에 정보가 없다") 아래에서는 실제 시세도 그 분포에서 뽑은 한 번이므로 백분위가
+    균등해진다. 꼬리 비율은 `tests/test_entry_stability.py`가 고정한다.
+
+    한계: 날짜를 통째로 섞으므로 변동성 뭉침도 사라진다. 청산 규칙(트레일링)의 성적은
+    뭉침에 조금 기대므로, 그 차이가 "조건의 정보"로 읽힐 수 있다.
+
+    반환: {조건명: {trials, avg_of_avgs, p95, percentile_of_actual, actual, n,
+                    entry_ratio, method}}
+      entry_ratio — 기준선 평균 진입 수 / 실제 진입 수(참고용. 1에서 멀어도 불공정이
+      아니다 — 같은 조건이 다른 세계에서 그만큼 켜졌다는 뜻이다).
+    """
+    import random as _random
+
+    names = list(conditions)
+    actual = {name: event_study(series_list, conditions[name], horizon,
+                                arm=arm, drop=drop, cost=cost) for name in names}
+    sims: dict[str, list[float]] = {name: [] for name in names}
+    sim_n: dict[str, list[int]] = {name: [] for name in names}
+    live = [name for name in names if actual[name]["n"]]
+    for t in range(max(0, int(trials)) if live else 0):
+        world = shuffled_days(series_list, _random.Random(seed + t))
+        for name in live:
+            stat = event_study(world, conditions[name], horizon,
+                               arm=arm, drop=drop, cost=cost)
+            if stat["n"] and stat["avg_ret"] is not None:
+                sims[name].append(stat["avg_ret"])
+                sim_n[name].append(stat["n"])
+
+    out = {}
+    for name in names:
+        act, dist = actual[name], sorted(sims[name])
+        if not act["n"]:
+            out[name] = {"trials": 0, "avg_of_avgs": None, "p95": None,
+                         "percentile_of_actual": None, "actual": None, "n": 0}
+            continue
+        if not dist:
+            out[name] = {"trials": 0, "avg_of_avgs": None, "p95": None,
+                         "percentile_of_actual": None, "actual": act["avg_ret"],
+                         "n": act["n"]}
+            continue
+        # 동률은 절반으로 센다(mid-p). 안 그러면 기준선과 **정확히 같은** 값이
+        # 백분위 0으로 나와 "우연보다 나쁨"으로 읽힌다. 실제로 그렇게 나와서 알아챘다.
+        below = sum(1 for x in dist if x < act["avg_ret"])
+        below += sum(1 for x in dist if x == act["avg_ret"]) / 2
+        out[name] = {
+            "trials": len(dist),
+            "avg_of_avgs": round(sum(dist) / len(dist), 4),
+            "p95": round(dist[max(0, int(len(dist) * 0.95) - 1)], 4),
+            "percentile_of_actual": round(below / len(dist) * 100, 1),
+            "actual": act["avg_ret"],
+            "n": act["n"],
+            "entry_ratio": round(sum(sim_n[name]) / len(sim_n[name]) / act["n"], 3),
+            "method": "shuffled_days",
+        }
+    return out
+
+
 def permuted_baseline(series_list: list[dict], condition_fn,
                       horizon: int = DEFAULT_HORIZON,
                       arm=DEFAULT_ARM, drop=DEFAULT_DROP,
                       cost: float = 0.003, trials: int = 200,
                       seed: int = 20260829) -> dict:
-    """**진입 빈도만 같고 시점은 무작위인** 기준선(순수).
-
-    조건 대신 "확률 p로 진입"하는 함수를 같은 `event_study`에 태운다. 그래야
-    **재진입 금지 규칙이 양쪽에 똑같이** 적용된다.
-
-    첫 구현은 무작위 시점 k개를 뽑아 독립적으로 시뮬레이션했는데, 그건 공정한
-    비교가 아니었다. 실제 조건은 청산할 때까지 다시 사지 않는 반면 무작위 쪽은
-    상승 구간의 여러 시점을 겹쳐 담을 수 있어, **기준선이 실제보다 유리해진다.**
-    실데이터에서 `베이스라인(무조건)` 조건이 백분위 0으로 나와 들켰다 — 정의상
-    시점을 고르지 않는 조건이므로 기준선과 같아야 하는데 그렇지 않았다.
-    음성 대조가 검사 자체의 결함을 잡아낸 것이다.
-
-    반환: {trials, avg_of_avgs, p95, percentile_of_actual, actual, n}
-    """
-    import random as _random
-
-    actual = event_study(series_list, condition_fn, horizon,
-                         arm=arm, drop=drop, cost=cost)
-    if not actual["n"]:
-        return {"trials": 0, "avg_of_avgs": None, "p95": None,
-                "percentile_of_actual": None, "actual": None, "n": 0}
-
-    # 무조건 진입했을 때의 건수 → 조건의 진입 빈도(=확률)를 추정한다.
-    full = event_study(series_list, lambda f: True, horizon,
-                       arm=arm, drop=drop, cost=cost)
-    rate = min(1.0, actual["n"] / full["n"]) if full["n"] else 1.0
-
-    sims = []
-    for t in range(trials):
-        rng = _random.Random(seed + t)
-        stat = event_study(series_list, lambda f: rng.random() < rate,
-                           horizon, arm=arm, drop=drop, cost=cost)
-        if stat["n"] and stat["avg_ret"] is not None:
-            sims.append(stat["avg_ret"])
-    if not sims:
-        return {"trials": 0, "avg_of_avgs": None, "p95": None,
-                "percentile_of_actual": None, "actual": actual["avg_ret"],
-                "n": actual["n"]}
-
-    sims.sort()
-    # 동률은 절반으로 센다(mid-p). 안 그러면 기준선과 **정확히 같은** 조건
-    # (`베이스라인(무조건)`, 진입확률 1.0)이 백분위 0으로 나와 "우연보다 나쁨"으로
-    # 읽힌다. 실제로 그렇게 나와서 알아챘다.
-    below = sum(1 for x in sims if x < actual["avg_ret"])
-    equal = sum(1 for x in sims if x == actual["avg_ret"])
-    below += equal / 2
-    return {
-        "trials": len(sims),
-        "avg_of_avgs": round(sum(sims) / len(sims), 4),
-        "p95": round(sims[int(len(sims) * 0.95) - 1], 4),
-        "percentile_of_actual": round(below / len(sims) * 100, 1),
-        "actual": actual["avg_ret"],
-        "n": actual["n"],
-        "rate": round(rate, 4),
-    }
+    """조건 하나의 무정보 기준선(순수). 설명은 `permuted_baselines`에 있다."""
+    return permuted_baselines(
+        series_list, {"_": condition_fn}, horizon,
+        arm=arm, drop=drop, cost=cost, trials=trials, seed=seed)["_"]
 
 
 def bootstrap_conditions(series_list: list[dict],
@@ -447,10 +519,66 @@ def bootstrap_conditions(series_list: list[dict],
         key=lambda r: r["win_rate"], reverse=True)
 
 
+def load_cached_series(min_bars: int = MIN_HISTORY * 2) -> list[dict]:
+    """로컬 일봉 캐시의 전 종목 → series_list (네트워크 없음).
+
+    심사표(`CONDITION_REVIEW`)를 **다시 잴 수 있게** 입력을 고정한다. 캐시에는
+    거래량이 없어 `vol_z`는 계산되지 않는다(조건 세트는 거래량을 쓰지 않는다).
+    """
+    import price_sanity as ps
+
+    calendar = ps.trading_calendar()
+    root = ps._cache_root() / "ohlcv"
+    tickers = sorted({p.stem.rsplit("_", 1)[0] for p in root.glob("*_*.json")})
+    out = []
+    for ticker in tickers:
+        closes = [float(c) for _, c in ps.load_series(ticker, calendar) if c]
+        if len(closes) >= min_bars:
+            out.append({"ticker": ticker, "closes": closes, "volumes": None})
+    return out
+
+
+def review_conditions(series_list: list[dict], *, trials: int = 200,
+                      boot_trials: int = 100, cost: float = 0.003) -> dict:
+    """조건 심사표를 다시 잰다(순수) — `CONDITION_REVIEW`와 같은 모양.
+
+    전체·전반·후반 각각을 **그 구간의 기준선**과 대조한다. 한 구간이 만든 값을
+    "조건이 통한다"로 읽지 않으려면 둘 다 넘어야 한다(`half_split_holds`).
+    """
+    conds = {k: v for k, v in CONDITIONS.items() if k != "베이스라인(무조건)"}
+    first, second = split_halves(series_list)
+    whole = permuted_baselines(series_list, conds, cost=cost, trials=trials)
+    h1 = permuted_baselines(first, conds, cost=cost, trials=trials)
+    h2 = permuted_baselines(second, conds, cost=cost, trials=trials)
+    boot = {r["name"]: r["win_rate"]
+            for r in bootstrap_conditions(series_list, conds, cost=cost,
+                                          trials=boot_trials)}
+
+    def _edge(b):
+        if not b or b.get("actual") is None or b.get("avg_of_avgs") is None:
+            return None
+        return round(b["actual"] - b["avg_of_avgs"], 4)
+
+    out = {}
+    for name in conds:
+        w = whole[name]
+        out[name] = {
+            "percentile": w.get("percentile_of_actual"),
+            "bootstrap": boot.get(name),
+            "actual": w.get("actual"),
+            "baseline": w.get("avg_of_avgs"),
+            "n": w.get("n"),
+            "halves": (_edge(h1[name]), _edge(h2[name])),
+            "half_pct": (h1[name].get("percentile_of_actual"),
+                         h2[name].get("percentile_of_actual")),
+        }
+    return out
+
+
 def format_stability(baselines: dict, boot: list[dict]) -> str:
     """조건별 기준선 대비 위치 + 1위 유지율."""
     lines = ["🧪 안정성 검사 — 조건이 '아무 때나 사기'보다 나은가",
-             "   ※ 시점을 섞은 기준선(종목·진입 빈도 동일, 위치만 무작위)과 대조합니다.",
+             "   ※ 날짜 순서를 섞은 대리 시세(종목별 수익률 분포·동조성 동일)에 같은 조건을 돌린 기준선과 대조합니다.",
              "   ※ 백분위 95 미만이면 **우연으로 설명되는 범위**입니다."]
     for name, b in baselines.items():
         if not b or b.get("percentile_of_actual") is None:
@@ -641,6 +769,14 @@ if __name__ == "__main__":
     import sys
     if "--tag" in sys.argv:
         print(_tag_real_entries())
+    elif "--review" in sys.argv:
+        # 로컬 캐시로 심사표를 다시 잰다(네트워크 없음). 결과를 보고 사람이
+        # `CONDITION_REVIEW`를 고친다 — 자동으로 덮어쓰지 않는다.
+        import json as _json
+        series = load_cached_series()
+        bars = sorted(len(x["closes"]) for x in series)
+        print(f"로컬 캐시 {len(series)}종목 × 중앙 {bars[len(bars) // 2] if bars else 0}일")
+        print(_json.dumps(review_conditions(series), ensure_ascii=False, indent=1))
     else:
         years = int(sys.argv[sys.argv.index("--years") + 1]) \
             if "--years" in sys.argv else 3
@@ -653,7 +789,6 @@ if __name__ == "__main__":
         print(format_conditions(run_conditions(series)))
         if "--stability" in sys.argv:
             print()
-            base = {name: permuted_baseline(series, fn)
-                    for name, fn in CONDITIONS.items()}
+            base = permuted_baselines(series, CONDITIONS)
             boot = bootstrap_conditions(series, trials=100)
             print(format_stability(base, boot))

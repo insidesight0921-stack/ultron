@@ -11,7 +11,8 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
 def _ui() -> str:
-    return (SCRIPTS / "paper_ui.py").read_text(encoding="utf-8")
+    from _paper_ui_source import ui_source  # 화면은 paper_ui_static/으로 나왔다(2026-11-12)
+    return ui_source()
 
 
 def test_the_endpoint_exists():
@@ -35,7 +36,7 @@ def test_the_endpoint_uses_the_quality_filtered_sample():
 def test_the_llm_narrative_is_off_by_default():
     """총평이 없어도 수치는 나와야 한다 — 로컬 모델 호출은 수십 초 걸린다."""
     ui = _ui()
-    assert "async def api_failure_analysis(llm: int = 0)" in ui
+    assert "def api_failure_analysis(llm: int = 0)" in ui
 
 
 def test_the_screen_says_it_does_not_name_a_cause():

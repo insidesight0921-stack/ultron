@@ -1,6 +1,8 @@
 # Private Data API 계약
 
-> 상태: 2026-08-26 watchlist·일정 읽기/쓰기 운영 전환 및 실제 Telegram E2E 완료
+> 상태: 2026-08-26 watchlist·일정 읽기/쓰기 운영 전환 및 실제 Telegram E2E 완료.
+> 2026-11-12 쓰기 활성화 검사 단순화·마이그레이션 도구 보관(§7 — §5의 readiness·permit·cutover·
+> candidate 절은 전환 당시 기록이며 현행 동작은 §7이 우선한다).
 > 목표: Shareable API와 프로세스·포트·토큰·라우터를 공유하지 않고 개인 데이터를
 > 로컬 소비자에게만 제공한다.
 
@@ -26,7 +28,7 @@
 | 메서드·경로 | 인증 | 응답 |
 |---|---|---|
 | `GET /health` | 불필요 | 서비스·버전·`private-auth-required` 경계만 반환 |
-| `GET /v1/private/status` | Bearer 필수 | read capabilities·watchlist/schedule write capability·`writes_enabled=true` |
+| `GET /v1/private/status` | Bearer 필수 | read capabilities·켜진 write capability·`writes_enabled`(잠금 기동이면 false) |
 | `GET /v1/private/watchlist` | Bearer 필수 | ticker·name·created_at allowlist와 count |
 | `GET /v1/private/schedule/events` | Bearer + chat scope 필수 | 해당 chat의 미완료 전체 일정, 최대 100건 |
 | `GET /v1/private/schedule/events/upcoming` | Bearer + chat scope 필수 | 해당 chat의 현재 이후 미완료 일정 |
@@ -323,6 +325,8 @@ apply를 한 흐름으로 결합하지만 생성자 기본값은 비활성이다
 
 ### 운영 활성화 전 readiness gate
 
+> **2026-11-12**: 아래는 전환 당시의 기록이다. 이 절의 검사·도구는 §7로 교체·보관됐다.
+
 `private_write_readiness.py`는 실행 환경이나 설정을 직접 읽거나 바꾸지 않고, 명시적으로
 주입한 증거만 검사하는 순수 fail-closed gate다. 경로나 DB 내용은 보고서와 오류에 넣지 않고
 고정 check code만 반환한다.
@@ -343,6 +347,8 @@ apply를 한 흐름으로 결합하지만 생성자 기본값은 비활성이다
 
 ### 공통 activation permit
 
+> **2026-11-12**: 아래는 전환 당시의 기록이다. 이 절의 검사·도구는 §7로 교체·보관됐다.
+
 readiness 전체 통과 뒤에만 `PrivateWriteActivationPermit`을 발급한다. 일반 readiness
 보고서나 호출자가 직접 만든 객체로는 대체할 수 없다.
 
@@ -358,6 +364,8 @@ readiness 전체 통과 뒤에만 `PrivateWriteActivationPermit`을 발급한다
   없으므로 launchd 8091 앱과 Telegram에 permit이 주입되지 않는다.
 
 ### cutover/rollback dry-run bundle
+
+> **2026-11-12**: 아래는 전환 당시의 기록이다. 이 절의 검사·도구는 §7로 교체·보관됐다.
 
 `private_write_cutover.py`는 실행 기능 없이 고정 순서와 현재·목표 상태만 검사한다.
 
@@ -375,6 +383,8 @@ readiness 전체 통과 뒤에만 `PrivateWriteActivationPermit`을 발급한다
   `rollback_verified` 두 개다. 검사 전후 운영 DB 해시·수정 시각은 동일했다.
 
 ### fresh backup과 격리 rollback rehearsal
+
+> **2026-11-12**: 아래는 전환 당시의 기록이다. 이 절의 검사·도구는 §7로 교체·보관됐다.
 
 2026-08-25 22:44 KST에 실행 중인 운영 SQLite를 온라인 방식으로 새 스냅샷
 `20260825T224422+0900`에 백업했다.
@@ -395,6 +405,8 @@ readiness 전체 통과 뒤에만 `PrivateWriteActivationPermit`을 발급한다
 
 ### 기본 비활성 atomic runtime bundle
 
+> **2026-11-12**: 아래는 전환 당시의 기록이다. 이 절의 검사·도구는 §7로 교체·보관됐다.
+
 `private_write_runtime.py`는 API writer/client/Telegram executor를 하나의 private JSON
 bundle로만 구성한다.
 
@@ -414,6 +426,8 @@ bundle로만 구성한다.
   따라서 8091 기본 앱은 mutation route 0개, 운영 DB의 write table도 0개다.
 
 ### 비설치 activation candidate와 runbook
+
+> **2026-11-12**: 아래는 전환 당시의 기록이다. 이 절의 검사·도구는 §7로 교체·보관됐다.
 
 `private_write_candidate.py`는 운영 Private root와 다른 빈 700 staging 디렉터리에만 candidate를
 exclusive 생성한다.
@@ -500,3 +514,97 @@ Telegram과 Paper는 `.env`에서 활성 token을 직접 로드하되 plist·로
 다음 단위는 운영 watchlist write cutover다. 서비스 중지·고정 파일 설치·`.env` 변경·서비스
 재시작과 운영 DB mutation schema 생성이 포함되므로, runbook의 정확한 변경·rollback을 다시
 제시하고 명시 승인을 받은 뒤에만 시작한다. 승인 뒤에도 전환 직전 fresh backup부터 반복한다.
+
+## 7. 현행 쓰기 활성화·잠금 계약 (2026-11-12)
+
+전환이 끝난 뒤에도 런타임은 기동할 때마다 전환 도구(dry-run cutover)를 다시 돌려 번들
+지문을 재계산했다. 그 지문에는 고정 백업 manifest의 내용 해시와 코드 상수가 들어 있어
+스냅샷 하나를 지우거나 Paper 정책표를 고치면 번들을 재발급해야 서비스가 떴고, 24시간
+백업 신선도까지 기동 조건이라 백업 잡이 밀리면 재시작이 곧 장애였다. 검사 50여 개 중
+실제 파일을 보는 것은 6개였고 나머지는 번들이 스스로 적은 값의 비교였다.
+
+### 기동 때 확인하는 것 (프로세스당 1회, `private_write_runtime.load_private_write_runtime_bundle`)
+
+| 확인 | 실패 코드 |
+|---|---|
+| `AI_AGENT_PRIVATE_WRITE_BUNDLE_PATH`가 없으면 파일을 읽지 않고 쓰기 미도입(None) | — |
+| 활성화 파일이 `data/private/private-write-activation.json` 그 자리, 일반 파일, group/other 권한 없음, 16KiB 이하, Private 루트도 700 | `invalid_bundle_file` |
+| JSON이 온전하고 중복 key가 없다 | `invalid_bundle_json`, `invalid_bundle_schema`, `duplicate_bundle_key` |
+| `version`이 1·2·3, `enabled`가 bool이고 true | `unsupported_bundle_version`, `invalid_bundle_flags`, `activation_disabled` |
+| v2 이상의 `schedule.enabled`, v3의 `paper.enabled`가 bool | `invalid_schedule_bundle_schema`, `invalid_paper_bundle_schema` |
+| `AI_AGENT_PRIVATE_API_TOKEN`이 32자 이상·공백 없음 | `invalid_private_api_token` |
+| `assistant.db`(Paper가 켜져 있으면 `paper.db`도)가 일반 파일·symlink 아님·group/other 권한 없음(`-wal`/`-shm` 포함) | `<db>_database_not_private` |
+| 읽기 전용 연결의 `PRAGMA quick_check`가 ok | `<db>_database_quick_check_failed` |
+| 전제 테이블 존재: `watchlist`, 일정이 켜져 있으면 `events`, Paper는 `portfolios·slots·positions·trades` | `<db>_database_schema_missing` |
+| `paper.db`의 `slots`에 행이 있다 | `paper_database_table_empty` |
+
+활성화 파일에서 읽는 필드는 `version`, `enabled`, `schedule.enabled`, `paper.enabled`뿐이다.
+예전 번들의 나머지 필드(`bundle_id`, `backup_manifest`, `*_enabled`, `*_owner`,
+`caller_policies` …)는 **있어도 읽지 않는다.** 운영 중인 v3 파일은 재발급 없이 그대로 실린다.
+
+### 뺀 것과 그로 인해 달라진 점
+
+- **고정 백업 manifest와 그 해시**: 기동이 "복구 검증된 특정 백업이 디스크에 있다"를 더는
+  증명하지 않는다. 대신 어떤 스냅샷을 지워도 기동이 막히지 않는다.
+- **24시간 백업 신선도**: 기동 조건 → 경고. `private_write_readiness.backup_freshness_status()`가
+  `{ok, newest_at, age_hours, detail, max_age_hours, databases}`를 돌려준다. 8091은 기동할 때
+  한 번 로그에 남기고, 상시 감시는 이 함수를 주기적으로 부르는 쪽(ops_probe)의 일이다.
+  **백업이 낡아도 쓰기는 켜진다.**
+- **원본 DB `integrity_check` + 메모리 복구** → `quick_check`. quick_check는 인덱스 내용과
+  테이블의 교차 검증·UNIQUE 검사를 하지 않는다. 전체 검증은 하루 두 번 도는 백업 잡
+  (`private_data_security.py`)이 한다.
+- **번들 지문(`bundle_id`)·permit fingerprint 대조**: 활성화 파일을 손으로 고쳐도 지문 불일치로
+  거부되지 않는다. 지문은 비밀 없이 코드만으로 계산되던 값이라 공격자를 막지는 못했고,
+  막던 것은 "도구를 거치지 않은 수정"이었다. 지금의 보호는 파일 권한(600, 700 디렉터리)뿐이다.
+- **자기 증명 플래그**(`rollback_verified`, `direct_db_fallback_disabled`,
+  `telegram_direct_writes_disabled` …)와 **번들 속 Paper 정책표 사본 대조**: 삭제.
+
+### 그대로인 것
+
+- **Paper 호출자 정책표** `private_paper_write_readiness.PAPER_TARGET_CALLER_POLICIES`는
+  실제 규칙이다. `paper_trade_identity`가 표에 없는 호출자·동작에 식별자를 발급하지 않고,
+  `PaperTradeWriteExecutor.require_ready`가 호출자별 동작·승인 방식(사람 승인/정책 승인/
+  파킹 전용 종목·슬롯)을 Private API 호출 전에 거부한다. 표를 고치면 재시작만으로 반영된다.
+- **activation permit**: DB 검사를 통과해야만 발급되는 프로세스 내부 증표이고 API writer·
+  client·executor 생성이 모두 요구한다. 결합 대상은 DB 절대 경로다(백업 manifest 아님).
+  `assistant.db` permit으로 Paper를 켤 수 없다.
+- preflight→submit→approve→apply 프로토콜, 멱등키·버전·감사 로그 계약(§5).
+
+### 검사가 실패하면: 쓰기만 잠근다
+
+| 프로세스 | 동작 |
+|---|---|
+| 8091 Private API | **읽기 전용으로 기동**한다(`load_runtime_bundle_or_lock`). 쓰기 라우트를 등록하지 않아 쓰기 요청은 404, `/v1/private/status`의 `writes_enabled=false`. 사유를 로그에 남긴다. 바인드 주소·포트·토큰 오류만 기동을 막는다 |
+| Telegram 봇 | 기동하고 쓰기를 잠근다. 신규 매수 거부, 청산(손절·익절)은 계속 기록 |
+| Paper UI | 조회 전용으로 기동, 매수·매도·IPO 기록은 「쓰기 잠금」 503 |
+
+잠금 사유는 `PrivateWriteRuntimeError`(활성화 파일·토큰) 또는 `PrivateWriteReadinessError`(DB)다.
+
+### 끝난 intent 본문 비우기
+
+`private_scoped_write_intents`는 일정 제목·메모, 거래 메모를 `payload_json`/`result_json`에
+영구히 들고 있었다(일정을 지워도 남았다). `ScopedApprovalWriteStore.purge_terminal_intent_bodies(
+older_than_days=N)`가 applied·rejected·expired 가운데 N일 지난 행의 두 열을 비운다. 멱등키
+해시·fingerprint·상태는 남으므로 비운 뒤에도 같은 키는 두 번 적용되지 않는다. **스케줄에
+걸려 있지 않다** — 운영자가 부른다. 관심종목 store의 `private_write_intents`는 대상이 아니다.
+
+### 보관한 도구
+
+cutover ×3, candidate ×3, rollback ×3, `private_write_reissue.py`,
+`private_schedule_write_readiness.py`와 옛 readiness·runtime은 테스트와 함께
+`archive/private_write_migration/`에 있다. `scripts/private_write_cutover.py`는
+`telegram_bot.py`가 import하는 예외 이름만 남긴 얇은 모듈이다.
+
+### 중복을 합친 곳 (동작·공개 이름은 그대로)
+
+- `private_data_api.register_write_routes()`: 세 도메인의 쓰기 라우트 5개씩을 한 등록기로.
+- `private_data_api_client.PrivateDataClient._submit_write/_preflight_write/_transition_write`:
+  도메인별 15개 공개 메서드(`submit_*`, `preflight_*`, `approve_*`, `reject_*`, `apply_*`)는
+  얇은 래퍼로 남았다.
+- `private_write_consumer.ApprovalWriteExecutor`: preflight→submit→approve→apply 흐름.
+  `private_{watchlist,schedule,paper}_write_consumer.py`는 payload·범위·승인 규칙만 가진다.
+- **합치지 않은 것**: `WatchlistWriteStore`(자체 테이블 `private_write_intents`·
+  `private_write_audit`·`private_resource_versions`)와 `ScopedApprovalWriteStore`. 테이블 이름만이
+  아니라 열 구성(범위 열 없음), preflight SQL(단일 JOIN), 식별자 정규화, 오류 문구가 달라
+  기존 테스트만으로는 동일 동작을 증명할 수 없다.
+

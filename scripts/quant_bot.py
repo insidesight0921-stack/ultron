@@ -38,13 +38,14 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+import series_cache as sc
 from storage_paths import PATHS
 from data_api_client import DataAPIError, ShareableDataClient, data_api_enabled
 from market_data_collector import (
@@ -613,34 +614,74 @@ def run(action: str = "phase", **kwargs) -> tuple[str, list[dict]]:
     if action == "phase":
         return format_snapshot(snap), []
 
-    # action == "recommend"
-    phase_override = kwargs.get("phase_override")
+    # action == "recommend" — 글과 목록을 **한 번의 계산**에서 낸다.
+    return recommend_bundle(
+        months=months, top_n=kwargs.get("top_n"), market=kwargs.get("market"),
+        phase_override=kwargs.get("phase_override"),
+        log_path=kwargs.get("log_path"), held=kwargs.get("held"), snap=snap,
+    ).text, []
+
+
+@dataclass
+class RecommendBundle:
+    """추천 한 번의 계산 결과 — 보여 줄 글과 실행할 목록이 **같은 계산**에서 나온다.
+
+    예전에는 텔레그램이 `run("recommend")`로 글을 받고, `recommend_top_n(phase)`를
+    **다시** 불러 실행 목록을 받았다. 두 번의 계산 사이에 시세 캐시·시간 초과가
+    달라지면 화면의 Top N과 승인 버튼이 사는 종목이 달랐다(2026-11-12 리뷰).
+    """
+    text: str
+    recs: list
+    coverage: dict
+    phase: str | None
+    snapshot: "PhaseSnapshot | None" = None
+    ok: bool = False            # 추천이 나왔고 커버리지가 문턱을 넘었는가
+    error: str = ""             # 계산 자체가 실패했을 때의 이유
+
+
+def recommend_bundle(*, months: int = 24, top_n=None, market: str | None = None,
+                     phase_override: str | None = None, log_path=None,
+                     held: Iterable[str] | None = None,
+                     snap: "PhaseSnapshot | None" = None) -> RecommendBundle:
+    """국면 → 추천 → 커버리지 → 글을 **한 번에**. 텔레그램 월간 리밸런싱용.
+
+    돌려주는 `RecommendBundle`: text(보여 줄 글) · recs(실행할 목록) · coverage ·
+    phase · snapshot · ok(`recs`가 있고 `coverage_ok`) · error.
+    예외를 던지지 않는다 — 실패는 `error`와 글에 담긴다.
+    """
+    if snap is None:
+        try:
+            snap = snapshot(months=max(18, min(60, int(months))))
+        except Exception as e:
+            log.error(f"snapshot 실패: {e}")
+            return RecommendBundle(text=f"❌ 콴텍봇 snapshot 실패: {e}", recs=[],
+                                   coverage=empty_coverage(None, market, "국면 계산 실패"),
+                                   phase=None, error=str(e) or type(e).__name__)
+    market = (market or "KOSPI200").strip()
     phase = phase_override if phase_override in PHASES else snap.consensus_phase
     if not phase:
-        return (
-            format_snapshot(snap)
-            + "\n\n❌ 종목 추천 불가 — 거시 국면 미확정. ECOS/FRED 키 또는 네트워크 확인.",
-            [],
-        )
-
-    market = (kwargs.get("market") or "KOSPI200").strip()
-    top_n_arg = kwargs.get("top_n")
+        return RecommendBundle(
+            text=(format_snapshot(snap)
+                  + "\n\n❌ 종목 추천 불가 — 거시 국면 미확정. ECOS/FRED 키 또는 네트워크 확인."),
+            recs=[], coverage=empty_coverage(None, market, "거시 국면 미확정"),
+            phase=None, snapshot=snap, error="국면 판정 없음")
     try:
-        top_n = int(top_n_arg) if top_n_arg is not None else None
+        top_n = int(top_n) if top_n is not None else None
     except (TypeError, ValueError):
         top_n = None
 
     try:
         weights_all = parse_phase_weights_from_wiki()
-        recs = recommend_top_n(
+        recs, coverage = recommend_with_coverage(
             phase=phase, market=market, top_n=top_n, weights=weights_all,
+            log_path=log_path, held=held,
         )
     except Exception as e:
         log.exception("recommend 실패")
-        return (
-            format_snapshot(snap) + f"\n\n❌ 콴텍봇 recommend 실패: {e}",
-            [],
-        )
+        return RecommendBundle(
+            text=format_snapshot(snap) + f"\n\n❌ 콴텍봇 recommend 실패: {e}",
+            recs=[], coverage=empty_coverage(phase, market, "추천 계산 실패"),
+            phase=phase, snapshot=snap, error=str(e) or type(e).__name__)
 
     text = format_recommendations(
         phase=phase, recommendations=recs,
@@ -648,8 +689,10 @@ def run(action: str = "phase", **kwargs) -> tuple[str, list[dict]]:
         needs_recheck=snap.needs_recheck,
         weights=weights_all.get(phase),
         snapshot_text=format_snapshot(snap),
+        coverage=coverage,
     )
-    return text, []
+    return RecommendBundle(text=text, recs=recs, coverage=coverage, phase=phase,
+                           snapshot=snap, ok=bool(recs) and coverage_ok(coverage))
 
 
 
@@ -774,32 +817,93 @@ def parse_phase_weights_from_wiki(path: Path | None = None) -> dict[str, dict[st
 # ─── fundamental + market cap collector adapters ─────────────
 
 
+# 팩터 스냅샷의 마지막 판정(시장별) — 무엇을 썼고, 기준일이 언제고, 왜 안 썼는지.
+# 추천의 커버리지 보고가 읽는다. 값이 비어 있으면 아직 조회한 적이 없는 것이다.
+FACTOR_STATUS: dict[str, dict] = {}
+
+
+def factor_status(market: str = "KOSPI") -> dict:
+    """그 시장 팩터 스냅샷의 마지막 판정 사본. 없으면 빈 dict."""
+    return dict(FACTOR_STATUS.get(str(market).upper(), {}))
+
+
+def _note_factor(market: str, **fields) -> None:
+    FACTOR_STATUS[str(market).upper()] = {"market": str(market).upper(), **fields}
+
+
+def _fresh_api_factors(market: str, today: str | None = None, *,
+                       note: bool = True) -> dict | None:
+    """Data API의 팩터 스냅샷 — **기준일이 계약 안일 때만.** 아니면 None.
+
+    2026-11-12: 예전에는 `latest_factors`가 주는 것을 기준일을 보지 않고 썼다.
+    수집이 멈추면 몇 주 전 PBR·시가총액이 「현재 팩터」로 z-score에 들어갔고,
+    결과 어디에도 그 날짜가 남지 않았다. 지수·VIX·수급에서 네 번 겪은 실패가
+    여기에만 남아 있었다. 낡았으면 쓰지 않고 이유를 `FACTOR_STATUS`에 남긴다
+    (`note=False`면 판정만 하고 기록은 건드리지 않는다 — 시가총액 쪽 호출용).
+    """
+    if not data_api_enabled():
+        return None
+    payload = _DATA_API_CLIENT.latest_factors(market)
+    if payload is None:
+        return None
+    # 행 수 하한은 여기서 보지 않는다 — 비는 정도는 커버리지(팩터 결측률)가 말한다.
+    ok, reason = sc.require_fresh(payload, "factors", today, min_rows=0)
+    if not ok:
+        if note:
+            log.warning("팩터 스냅샷(%s)이 낡았다 — 쓰지 않는다: %s", market, reason)
+            _note_factor(market, source="none", as_of=payload.get("as_of"),
+                         fresh=False, reason=reason)
+        return None
+    if note:
+        _note_factor(market, source="api", as_of=payload.get("as_of"),
+                     fresh=True, reason="")
+    return payload
+
+
+def _stale_reason(market: str) -> str:
+    return str(FACTOR_STATUS.get(str(market).upper(), {}).get("reason") or "")
+
+
 def fetch_fundamentals(market: str = "KOSPI") -> dict[str, dict[str, float]]:
-    """API 우선 ticker별 공개 fundamental. 실패 시 collector, 최종 빈 dict."""
-    if data_api_enabled():
-        try:
-            payload = _DATA_API_CLIENT.latest_factors(market)
-            if payload is not None:
-                return payload["fundamentals"]
-        except (DataAPIError, ValueError) as exc:
-            log.warning("Shareable Data API fundamental 실패 — collector 사용: %s", exc)
+    """API 우선 ticker별 공개 fundamental. 실패 시 collector, 최종 빈 dict.
+
+    API 스냅샷이 계약보다 낡았으면 쓰지 않고 collector로 간다(`_fresh_api_factors`).
+    """
+    FACTOR_STATUS.pop(str(market).upper(), None)
+    try:
+        payload = _fresh_api_factors(market)
+        if payload is not None:
+            return payload["fundamentals"]
+    except (DataAPIError, ValueError) as exc:
+        log.warning("Shareable Data API fundamental 실패 — collector 사용: %s", exc)
+    stale = _stale_reason(market)
     today = datetime.now().strftime("%Y%m%d")
     try:
-        return fetch_fundamental_data(today, market=market)
+        got = fetch_fundamental_data(today, market=market)
     except Exception as e:
         log.warning(f"fundamental fetch 실패 ({market}): {e}")
+        _note_factor(market, source="none", as_of=None, fresh=False,
+                     reason=(f"{stale} · " if stale else "") + f"실시간 수집 실패({e})")
         return {}
+    if got:
+        _note_factor(market, source="collector", as_of=today, fresh=True, reason="")
+    else:
+        _note_factor(market, source="none", as_of=None, fresh=False,
+                     reason=(f"{stale} · " if stale else "") + "실시간 수집 빈 응답")
+    return got
 
 
 def fetch_market_caps(market: str = "KOSPI") -> dict[str, float]:
-    """API 우선 ticker별 공개 시가총액. 실패 시 collector, 최종 빈 dict."""
-    if data_api_enabled():
-        try:
-            payload = _DATA_API_CLIENT.latest_factors(market)
-            if payload is not None:
-                return payload["market_caps"]
-        except (DataAPIError, ValueError) as exc:
-            log.warning("Shareable Data API 시가총액 실패 — collector 사용: %s", exc)
+    """API 우선 ticker별 공개 시가총액. 실패 시 collector, 최종 빈 dict.
+
+    신선도 규칙은 `fetch_fundamentals`와 같다.
+    """
+    try:
+        payload = _fresh_api_factors(market, note=False)
+        if payload is not None:
+            return payload["market_caps"]
+    except (DataAPIError, ValueError) as exc:
+        log.warning("Shareable Data API 시가총액 실패 — collector 사용: %s", exc)
     today = datetime.now().strftime("%Y%m%d")
     try:
         return fetch_market_cap_data(today, market=market)
@@ -821,14 +925,59 @@ def _ohlcv_cache_path(ticker: str, end_date: str) -> Path:
     return _OHLCV_CACHE_DIR / f"{ticker}_{end_date}.json"
 
 
+def _close_frame(closes, last_obs: str | None = None):
+    """종가 목록 → DataFrame['종가']. **마지막 봉 날짜를 `attrs["last_obs"]`에 싣는다.**
+
+    예전에는 종가만 꺼내고 날짜를 버렸다 — 캐시의 `as_of`는 요청일이라, 상류가
+    멈춰 3주 묵은 시계열도 「오늘 받은 것」으로 12-1 모멘텀과 현재가를 냈다
+    (2026-11-12). 날짜를 모르면(옛 캐시·주입 자료) attrs를 비워 둔다.
+    """
+    import pandas as pd  # 지연 import
+    df = pd.DataFrame({"종가": list(closes)})
+    if last_obs:
+        df.attrs["last_obs"] = last_obs
+    return df
+
+
+def _latest_fresh_ohlcv(ticker: str):
+    """요청일과 무관하게 **가장 최근 캐시** — 마지막 봉이 계약 안일 때만. 아니면 None.
+
+    실시간 조회가 시간 초과·실패했을 때의 물러설 자리다. 월 첫 영업일 09:30에는
+    「오늘 요청한 캐시」가 하나도 없어 200종목이 전부 실시간으로 가는데, 3초 안에
+    못 받은 종목은 통째로 빠졌다. 지난주 스캔이 남긴 캐시가 계약(달력 7일) 안이면
+    그것으로 점수를 내고, 기준일을 결과에 남긴다. 낡았으면 쓰지 않는다.
+    """
+    payload = None
+    if data_api_enabled():
+        try:
+            payload = _DATA_API_CLIENT.latest_ohlcv(ticker)
+        except (DataAPIError, ValueError):
+            payload = None
+    if payload is None:
+        try:
+            payload = sc.load_latest("ohlcv", folder=_OHLCV_CACHE_DIR, ticker=ticker)
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"OHLCV 최신 캐시 로드 실패 {ticker}: {e}")
+            payload = None
+    if not payload:
+        return None
+    try:
+        last = sc.last_obs_of(payload, "ohlcv")
+        if sc.bar_freshness(last)[0] is not True:
+            return None
+        return _close_frame([float(x) for x in payload["series"]["close"]], last)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def _load_ohlcv_cache(ticker: str, end_date: str):
     """ticker × end_date 캐시 hit → close pd.Series (DataFrame['종가'])로 복원. miss → None."""
     if data_api_enabled():
         try:
             payload = _DATA_API_CLIENT.latest_ohlcv(ticker)
             if payload is not None and payload["as_of"] == end_date:
-                import pandas as pd  # 지연 import
-                return pd.DataFrame({"종가": payload["series"]["close"]})
+                return _close_frame(payload["series"]["close"],
+                                    sc.last_obs_of(payload, "ohlcv"))
         except (DataAPIError, ValueError) as exc:
             log.debug("Shareable Data API OHLCV 실패 — 기존 캐시 사용 (%s): %s", ticker, exc)
 
@@ -841,8 +990,8 @@ def _load_ohlcv_cache(ticker: str, end_date: str):
         data = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not data.get("close"):
             return None
-        import pandas as pd  # 지연 import
-        return pd.DataFrame({"종가": [float(x) for x in data["close"]]})
+        return _close_frame([float(x) for x in data["close"]],
+                            sc.last_obs_of(data, "ohlcv"))
     except Exception as e:
         log.debug(f"OHLCV 캐시 로드 실패 {ticker}: {e}")
         return None
@@ -879,8 +1028,7 @@ def fetch_ohlcv_cached(ticker: str, start: str, end: str):
     except Exception as e:
         log.debug(f"{ticker} ohlcv fetch 실패: {e}")
         return None
-    import pandas as pd
-    return pd.DataFrame({"종가": payload["series"]["close"]})
+    return _close_frame(payload["series"]["close"], sc.last_obs_of(payload, "ohlcv"))
 
 
 # ─── 5팩터 raw 점수 ────────────────────────────
@@ -1007,6 +1155,416 @@ class StockRecommendation:
     raw_factors: dict
     z_factors: dict
     current_price: float | None
+    # 현재가의 기준일(마지막 봉). 모르면 None — 옛 캐시·주입 자료.
+    price_as_of: str | None = None
+
+
+# ─── 커버리지 (2026-11-12) ─────────────────────
+#
+# 월간 추천은 「universe 200종목의 순위」라고 읽히지만, 실제로는 **그날 3초 안에
+# 시세를 받은 종목들의 순위**였다. 월 첫 영업일 09:30에는 오늘 날짜 캐시가 없어
+# 전 종목이 실시간 조회로 가고, 늦은 종목은 INFO 한 줄로 빠졌다. z-score는 남은
+# 종목끼리 계산됐고, **보유 종목이 시세 시간 초과로 빠지면 다음 단계는 그것을
+# 「추천에서 탈락 = 퇴출」로 읽었다.** 팩터 스냅샷이 비면 `combine_factor_scores`가
+# 결측 팩터의 가중치를 나머지에 몰아 주어 종합점수가 모멘텀 하나로 줄었는데,
+# 그것도 표시가 없었다. 그래서 계산과 함께 **무엇이 빠졌는지**를 돌려준다.
+COVERAGE_MIN = 0.9            # 점수가 나온 종목 / universe. 미만이면 부분 유니버스다
+FACTOR_MISSING_MAX = 0.5      # 가중치가 있는 팩터의 결측률 상한
+QUOTE_TIMEOUT_SEC = 3.0       # 캐시 miss 한 종목의 실시간 조회 대기
+QUOTE_TIMEOUT_CIRCUIT = 12    # 시간 초과가 최소 이만큼 쌓여야 그 실행의 실시간 조회를 멈춘다
+
+UNSCORED_REASONS = {
+    "timeout": "시세 시간 초과",
+    "no_data": "시세 없음",
+    "short": "이력 부족",
+    "stale": "시세 낡음",
+    "no_factor": "팩터 전부 결측",
+}
+
+
+def _call_with_deadline(fn, timeout: float, *args):
+    """(status ∈ ok|error|timeout, 값). **timeout초 뒤에는 반드시 돌아온다.**
+
+    스레드는 죽일 수 없다 — 그래서 데몬 스레드에서 돌리고 기다림만 끊는다.
+    `with ThreadPoolExecutor`는 빠져나갈 때 멈춘 호출을 끝까지 기다려 「3초」가
+    무제한이었고(2026-11-10), 풀 워커는 데몬이 아니라 종료까지 붙잡는다.
+    버려진 스레드가 쌓이지 않게 하는 것은 호출부의 몫이다(QUOTE_TIMEOUT_CIRCUIT).
+    """
+    import threading
+
+    box: dict = {}
+    done = threading.Event()
+
+    def _work():
+        try:
+            box["value"] = fn(*args)
+        except BaseException as exc:  # noqa: BLE001 — 결과로 넘긴다
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=_work, name="quant-quote", daemon=True).start()
+    if not done.wait(timeout):
+        return "timeout", None
+    if "error" in box:
+        return "error", box["error"]
+    return "ok", box.get("value")
+
+
+def empty_coverage(phase: str | None = None, market: str | None = None,
+                   problem: str = "") -> dict:
+    """계산을 시작하지 못했을 때의 커버리지(순수) — 「모름」이지 「100%」가 아니다."""
+    return {
+        "phase": phase, "market": market, "universe": 0, "scored": 0,
+        "coverage": None, "dropped_timeout": 0, "dropped_other": 0,
+        "dropped": {}, "from_cache_fallback": 0, "undated": 0,
+        "as_of_min": None, "as_of_max": None, "unscored": [],
+        "factor_missing_rate": {}, "factors_degraded": [], "factor_status": {},
+        "held_unscored": [], "note": problem,
+    }
+
+
+def coverage_problems(coverage: dict | None, *, min_coverage: float = COVERAGE_MIN,
+                      max_factor_missing: float = FACTOR_MISSING_MAX) -> list[str]:
+    """이 추천을 그대로 실행하면 안 되는 이유들(순수). 없으면 빈 목록."""
+    if not coverage:
+        return ["커버리지 정보 없음"]
+    problems: list[str] = []
+    if coverage.get("note"):
+        problems.append(str(coverage["note"]))
+    total = coverage.get("universe") or 0
+    scored = coverage.get("scored") or 0
+    if not total:
+        if not coverage.get("note"):
+            problems.append("universe가 비었다")
+        return problems
+    ratio = scored / total
+    if ratio < min_coverage:
+        problems.append(
+            f"커버리지 {ratio:.0%} < {min_coverage:.0%} — {total}종목 중 {scored}종목만 "
+            "점수가 나왔습니다(부분 유니버스 순위)")
+    degraded = [f for f, rate in (coverage.get("factor_missing_rate") or {}).items()
+                if f in (coverage.get("weighted_factors") or SCORING_FACTORS)
+                and rate is not None and rate > max_factor_missing]
+    if degraded:
+        why = "; ".join(f"{m}: {st.get('reason')}" for m, st in
+                        (coverage.get("factor_status") or {}).items() if st.get("reason"))
+        problems.append(
+            f"팩터 {'·'.join(degraded)} 결측률이 {max_factor_missing:.0%}를 넘었습니다 — "
+            "종합점수가 남은 팩터만으로 계산됐습니다" + (f" ({why})" if why else ""))
+    if coverage.get("held_unscored"):
+        problems.append(
+            "보유 종목 중 점수를 못 낸 종목: " + ", ".join(coverage["held_unscored"])
+            + " — 「추천 탈락」이 아니라 「미산출」입니다")
+    return problems
+
+
+def coverage_ok(coverage: dict | None, *, min_coverage: float = COVERAGE_MIN,
+                max_factor_missing: float = FACTOR_MISSING_MAX) -> bool:
+    """이 추천을 리밸런싱에 써도 되는가(순수). 텔레그램 층이 실행 전에 부른다."""
+    return not coverage_problems(coverage, min_coverage=min_coverage,
+                                 max_factor_missing=max_factor_missing)
+
+
+def unscored_tickers(coverage: dict | None) -> set[str]:
+    """점수를 **못 낸** 종목(순수). 추천 목록에 없다는 이유로 퇴출시키면 안 되는 종목들."""
+    return {str(row.get("ticker")) for row in (coverage or {}).get("unscored", [])}
+
+
+def format_coverage(coverage: dict | None) -> str:
+    """커버리지 보고 글(순수). 정보가 없으면 빈 문자열."""
+    if not coverage or not coverage.get("universe"):
+        note = (coverage or {}).get("note")
+        return f"⚠️ 커버리지 판정 불가 — {note}" if note else ""
+    total, scored = coverage["universe"], coverage.get("scored", 0)
+    head = f"🧾 커버리지 {scored}/{total} ({scored / total:.0%})"
+    lo, hi = coverage.get("as_of_min"), coverage.get("as_of_max")
+    if hi:
+        span = sc.fmt_day(hi) if lo == hi else f"{sc.fmt_day(lo)}~{sc.fmt_day(hi)}"
+        head += f" · 시세 기준일 {span}"
+    lines = [head]
+    dropped = coverage.get("dropped") or {}
+    parts = [f"{UNSCORED_REASONS.get(k, k)} {n}" for k, n in dropped.items() if n]
+    if parts:
+        lines.append(f"   미산출 {total - scored}: " + " · ".join(parts))
+    extras = []
+    if coverage.get("from_cache_fallback"):
+        extras.append(f"실시간 조회 실패로 최근 캐시 사용 {coverage['from_cache_fallback']}종목")
+    if coverage.get("undated"):
+        extras.append(f"기준일 불명 {coverage['undated']}종목")
+    if extras:
+        lines.append("   " + " · ".join(extras))
+    rates = coverage.get("factor_missing_rate") or {}
+    shown = [f"{f} {rate:.0%}" for f, rate in rates.items() if rate]
+    if shown:
+        lines.append("   팩터 결측: " + " · ".join(shown))
+    for market, status in (coverage.get("factor_status") or {}).items():
+        if status.get("as_of") and status.get("fresh"):
+            lines.append(f"   팩터 스냅샷 {market} 기준일 {sc.fmt_day(status['as_of'])}")
+        elif status.get("reason"):
+            lines.append(f"   팩터 스냅샷 {market} 미사용 — {status['reason']}")
+    for problem in coverage_problems(coverage):
+        lines.append(f"⚠️ {problem}")
+    return "\n".join(lines)
+
+
+def recommend_with_coverage(
+    phase: str,
+    universe: list | None = None,
+    market: str = "KOSPI200",
+    top_n: int | None = None,
+    weights: dict | None = None,
+    fundamentals: dict | None = None,
+    market_caps: dict | None = None,
+    log_path=None,
+    *,
+    momentum_lookback: int = 252,
+    momentum_skip: int = 21,
+    vol_window: int = 63,
+    held: Iterable[str] | None = None,
+    quote_timeout: float | None = None,
+) -> tuple[list[StockRecommendation], dict]:
+    """phase별 Top N 추천 + **커버리지**. `recommend_top_n`과 같은 계산이다.
+
+    커버리지(dict):
+      universe / scored / coverage(비율)
+      dropped_timeout / dropped_other / dropped{이유: 수}
+      unscored [{ticker, name, reason}]   ← 「추천 안 됨」이 아니라 「점수 없음」
+      held_unscored [ticker]              ← held를 주면, 그중 점수를 못 낸 종목
+      from_cache_fallback / undated / as_of_min / as_of_max
+      factor_missing_rate {팩터: 결측률} / factor_status {시장: 스냅샷 판정}
+    판정은 `coverage_ok(coverage)` · 글은 `format_coverage(coverage)`.
+    """
+    if phase not in PHASES:
+        return [], empty_coverage(phase, market, f"알 수 없는 국면: {phase!r}")
+
+    if universe is None:
+        try:
+            from kium_bot import fetch_universe
+            universe = fetch_universe(market=market)
+        except Exception as e:
+            log.warning(f"universe fetch 실패: {e}")
+            return [], empty_coverage(phase, market, f"universe 조회 실패: {e}")
+    if not universe:
+        return [], empty_coverage(phase, market, "universe가 비었다")
+
+    if weights is None:
+        weights = parse_phase_weights_from_wiki()
+    phase_weights = weights.get(phase, {})
+    if not phase_weights or sum(phase_weights.values()) <= 0:
+        log.warning(f"phase '{phase}' 가중치 0 — 추천 불가")
+        return [], empty_coverage(phase, market, f"국면 '{phase}' 가중치가 0")
+
+    if top_n is None:
+        top_n = PHASE_TOP_N_DEFAULT.get(phase, 8)
+    top_n = max(1, int(top_n))
+
+    if market == "KOSDAQ150":
+        factor_markets = ("KOSDAQ",)
+    elif market == "KOSPI200+KOSDAQ150":
+        factor_markets = ("KOSPI", "KOSDAQ")
+    else:
+        factor_markets = ("KOSPI",)
+    factor_state: dict[str, dict] = {}
+    if fundamentals is None:
+        fundamentals = {}
+        for factor_market in factor_markets:
+            fundamentals.update(fetch_fundamentals(factor_market))
+            status = factor_status(factor_market)
+            if status:
+                factor_state[factor_market] = status
+    if market_caps is None:
+        market_caps = {}
+        for factor_market in factor_markets:
+            market_caps.update(fetch_market_caps(factor_market))
+
+    today = datetime.now()
+    start_date = (
+        today - timedelta(days=int(momentum_lookback * 1.6) + 30)
+    ).strftime("%Y%m%d")
+    end_date = today.strftime("%Y%m%d")
+    wait = QUOTE_TIMEOUT_SEC if quote_timeout is None else float(quote_timeout)
+
+    n_universe = len(universe)
+    log.info(
+        f"recommend OHLCV fetch 시작 (universe={n_universe}, "
+        "캐시 miss 시 병렬 fetch — 최대 2~3분)"
+    )
+
+    import threading
+    timeouts = {"n": 0}
+    timeouts_lock = threading.Lock()
+    # 시간 초과가 universe의 (1 − COVERAGE_MIN)을 넘으면 실시간 조회만으로는 이미
+    # 문턱을 못 넘는다 — 그 뒤로는 멈춘 스레드를 더 쌓지 않고 최근 캐시만 본다.
+    circuit = max(QUOTE_TIMEOUT_CIRCUIT, int(n_universe * (1 - COVERAGE_MIN)) + 1)
+
+    def _quote(ticker: str):
+        """(frame|None, 이유|None, 출처). 캐시 → 실시간(시간 제한) → 최근 캐시 순."""
+        cached = _load_ohlcv_cache(ticker, end_date)
+        if cached is not None:
+            return cached, None, "cache"
+        reason = "no_data"
+        with timeouts_lock:
+            tripped = timeouts["n"] >= circuit
+        if tripped:
+            reason = "timeout"      # 상류가 멈췄다 — 스레드를 더 쌓지 않는다
+        else:
+            status, value = _call_with_deadline(
+                fetch_ohlcv_cached, wait, ticker, start_date, end_date)
+            if status == "ok" and value is not None:
+                return value, None, "live"
+            if status == "timeout":
+                reason = "timeout"
+                with timeouts_lock:
+                    timeouts["n"] += 1
+                log.debug(f"{ticker} ohlcv timeout ({wait:g}s)")
+        fallback = _latest_fresh_ohlcv(ticker)
+        if fallback is not None:
+            return fallback, None, "fallback"
+        return None, reason, "none"
+
+    def _score_one(args_tuple):
+        """단일 종목 시세 + 팩터 계산. 점수를 못 내면 그 이유를 돌려준다."""
+        ticker, name = args_tuple
+        row = {"ticker": str(ticker), "name": str(name), "reason": None,
+               "factors": None, "current": None, "as_of": None, "source": "none"}
+        try:
+            df, reason, source = _quote(ticker)
+        except Exception as e:  # noqa: BLE001 — 한 종목의 실패가 전체를 멈추지 않는다
+            log.debug(f"{ticker} 시세 조회 예외: {e}")
+            df, reason, source = None, "no_data", "none"
+        row["source"] = source
+        if df is None:
+            row["reason"] = reason
+            return row
+        if len(df) < momentum_lookback + 1:
+            row["reason"] = "short"
+            return row
+        close = None
+        for col in ("종가", "Close", "close"):
+            if hasattr(df, "columns") and col in df.columns:
+                close = df[col]
+                break
+        if close is None:
+            row["reason"] = "no_data"
+            return row
+        last_obs = (getattr(df, "attrs", None) or {}).get("last_obs")
+        if sc.bar_freshness(last_obs)[0] is False:
+            row["reason"] = "stale"       # 마지막 봉이 계약보다 낡았다 — 점수를 내지 않는다
+            row["as_of"] = last_obs
+            return row
+        row["as_of"] = last_obs
+        try:
+            row["current"] = float(close.iloc[-1])
+        except Exception:
+            row["current"] = None
+        row["factors"] = compute_factor_scores(
+            close,
+            fundamental=fundamentals.get(ticker),
+            market_cap=market_caps.get(ticker),
+            momentum_lookback=momentum_lookback,
+            momentum_skip=momentum_skip,
+            vol_window=vol_window,
+        )
+        return row
+
+    # pykrx는 GIL 구간이 있어 workers=8 이상은 효과 감소 — 8로 제한
+    import concurrent.futures as _cf
+    rows: list[dict] = []
+    workers = min(8, n_universe)
+    with _cf.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(_score_one, pair): pair for pair in universe}
+        done = 0
+        for fut in _cf.as_completed(futs):
+            done += 1
+            if done % 25 == 0:
+                log.info(f"  진행 {done}/{n_universe} ({100*done/n_universe:.0f}%)")
+            rows.append(fut.result())
+
+    candidates = [r for r in rows if r["reason"] is None]
+    unscored = [{"ticker": r["ticker"], "name": r["name"], "reason": r["reason"]}
+                for r in rows if r["reason"] is not None]
+
+    # universe 안 z-score 정규화
+    z_arrays: dict[str, list] = {}
+    for f in SCORING_FACTORS:
+        z_arrays[f] = z_score_normalize([r["factors"].get(f) for r in candidates])
+
+    scored: list[StockRecommendation] = []
+    for i, r in enumerate(candidates):
+        z_f = {f: z_arrays[f][i] for f in SCORING_FACTORS}
+        comp = combine_factor_scores(z_f, phase_weights)
+        if comp is None:
+            unscored.append({"ticker": r["ticker"], "name": r["name"],
+                             "reason": "no_factor"})
+            continue
+        scored.append(StockRecommendation(
+            ticker=r["ticker"], name=r["name"],
+            composite_score=comp,
+            raw_factors=dict(r["factors"]),
+            z_factors=z_f,
+            current_price=r["current"],
+            price_as_of=r["as_of"],
+        ))
+    scored.sort(key=lambda r: r.composite_score, reverse=True)
+
+    dropped: dict[str, int] = {}
+    for row in unscored:
+        dropped[row["reason"]] = dropped.get(row["reason"], 0) + 1
+    weighted = [f for f in SCORING_FACTORS if float(phase_weights.get(f, 0.0)) > 0]
+    missing_rate = {
+        f: (sum(1 for r in candidates if r["factors"].get(f) is None) / len(candidates)
+            if candidates else None)
+        for f in weighted
+    }
+    days = [r["as_of"] for r in candidates if r["as_of"]]
+    held_set = {str(t) for t in (held or [])}
+    coverage = {
+        "phase": phase, "market": market,
+        "universe": n_universe, "scored": len(scored),
+        "coverage": len(scored) / n_universe,
+        "dropped_timeout": dropped.get("timeout", 0),
+        "dropped_other": sum(n for k, n in dropped.items() if k != "timeout"),
+        "dropped": dropped,
+        "from_cache_fallback": sum(1 for r in candidates if r["source"] == "fallback"),
+        "undated": sum(1 for r in candidates if not r["as_of"]),
+        "as_of_min": min(days) if days else None,
+        "as_of_max": max(days) if days else None,
+        "unscored": sorted(unscored, key=lambda row: row["ticker"]),
+        "weighted_factors": weighted,
+        "factor_missing_rate": missing_rate,
+        "factors_degraded": [f for f, rate in missing_rate.items()
+                             if rate is not None and rate > FACTOR_MISSING_MAX],
+        "factor_status": factor_state,
+        "held_unscored": sorted(held_set & {row["ticker"] for row in unscored}),
+        "note": "",
+    }
+    log.info(f"OHLCV fetch 완료 — {len(scored)}/{n_universe} 종목 점수 산출"
+             + (f" · 미산출 {dropped}" if dropped else ""))
+    if not coverage_ok(coverage):
+        for problem in coverage_problems(coverage):
+            log.warning("추천 커버리지: %s", problem)
+    if not scored:
+        log.info("recommend: 점수가 나온 종목 없음 — universe ohlcv 부족 추정")
+        return [], coverage
+
+    # **자르기 전에 남긴다(2026-09-02).** 예전에는 추천 종목이 텔레그램으로만
+    # 나가고 `quant_rebalance_last.json`에는 chat_id만 남아, 탭 B가 잴 원자료가
+    # 없었다. 선정 아래 같은 수를 대조군으로 함께 남긴다.
+    if log_path is not None:
+        try:
+            import bot_signal_log as _bsl
+            from datetime import datetime as _dt
+            _bsl.log_ranked("quant", scored,
+                            at=_dt.now().strftime("%Y-%m-%dT%H:%M:%S"),
+                            top_n=int(top_n), path=log_path, phase=phase,
+                            score_of=lambda r: r.composite_score,
+                            extra_of=lambda r: {"주도": max(r.z_factors,
+                                                          key=lambda f: r.z_factors[f])
+                                                if r.z_factors else None})
+        except Exception as e:                                  # noqa: BLE001
+            log.warning(f"봇 신호 기록 실패(무시): {e}")
+    return scored[:top_n], coverage
 
 
 def recommend_top_n(
@@ -1035,160 +1593,16 @@ def recommend_top_n(
 
     Returns:
       Top N StockRecommendation. universe 비었거나 phase 모르면 빈 list.
+
+    몇 종목이 빠졌는지는 여기서 알 수 없다 — 필요하면 같은 계산의
+    `recommend_with_coverage`를 쓴다(반환형을 바꾸지 않으려고 따로 뒀다).
     """
-    if phase not in PHASES:
-        return []
-
-    if universe is None:
-        try:
-            from kium_bot import fetch_universe
-            universe = fetch_universe(market=market)
-        except Exception as e:
-            log.warning(f"universe fetch 실패: {e}")
-            return []
-    if not universe:
-        return []
-
-    if weights is None:
-        weights = parse_phase_weights_from_wiki()
-    phase_weights = weights.get(phase, {})
-    if not phase_weights or sum(phase_weights.values()) <= 0:
-        log.warning(f"phase '{phase}' 가중치 0 — 추천 불가")
-        return []
-
-    if top_n is None:
-        top_n = PHASE_TOP_N_DEFAULT.get(phase, 8)
-    top_n = max(1, int(top_n))
-
-    if market == "KOSDAQ150":
-        factor_markets = ("KOSDAQ",)
-    elif market == "KOSPI200+KOSDAQ150":
-        factor_markets = ("KOSPI", "KOSDAQ")
-    else:
-        factor_markets = ("KOSPI",)
-    if fundamentals is None:
-        fundamentals = {}
-        for factor_market in factor_markets:
-            fundamentals.update(fetch_fundamentals(factor_market))
-    if market_caps is None:
-        market_caps = {}
-        for factor_market in factor_markets:
-            market_caps.update(fetch_market_caps(factor_market))
-
-    today = datetime.now()
-    start_date = (
-        today - timedelta(days=int(momentum_lookback * 1.6) + 30)
-    ).strftime("%Y%m%d")
-    end_date = today.strftime("%Y%m%d")
-
-    raw_results: list[tuple[str, str, dict, float | None]] = []
-    n_universe = len(universe)
-    log.info(
-        f"recommend OHLCV fetch 시작 (universe={n_universe}, "
-        "캐시 miss 시 병렬 fetch — 최대 2~3분)"
+    recs, _coverage = recommend_with_coverage(
+        phase, universe, market, top_n, weights, fundamentals, market_caps, log_path,
+        momentum_lookback=momentum_lookback, momentum_skip=momentum_skip,
+        vol_window=vol_window,
     )
-
-    def _score_one(args_tuple):
-        """단일 종목 OHLCV fetch + 팩터 계산.
-        캐시 hit: 즉시 반환. 캐시 miss: 3초 시도 후 skip (응답성 우선).
-        """
-        ticker, name = args_tuple
-        # 캐시 hit이면 네트워크 없이 즉시 반환
-        cached = _load_ohlcv_cache(ticker, end_date)
-        if cached is not None:
-            df = cached
-        else:
-            import concurrent.futures as _cf
-            # with 블록으로 쓰면 빠져나갈 때 shutdown(wait=True)가 멈춘 fetch를 끝까지
-            # 기다려 3초 제한이 무의미해진다(2026-11-10 리뷰) — 기다리지 않고 버린다.
-            ex = _cf.ThreadPoolExecutor(max_workers=1)
-            try:
-                fut = ex.submit(fetch_ohlcv_cached, ticker, start_date, end_date)
-                try:
-                    df = fut.result(timeout=3)   # miss면 3초만 대기
-                except _cf.TimeoutError:
-                    log.debug(f"{ticker} ohlcv timeout (3s) — skip")
-                    return None
-            finally:
-                ex.shutdown(wait=False)
-        if df is None or len(df) < momentum_lookback + 1:
-            return None
-        close = None
-        for col in ("종가", "Close", "close"):
-            if hasattr(df, "columns") and col in df.columns:
-                close = df[col]
-                break
-        if close is None:
-            return None
-        try:
-            current = float(close.iloc[-1])
-        except Exception:
-            current = None
-        factors = compute_factor_scores(
-            close,
-            fundamental=fundamentals.get(ticker),
-            market_cap=market_caps.get(ticker),
-            momentum_lookback=momentum_lookback,
-            momentum_skip=momentum_skip,
-            vol_window=vol_window,
-        )
-        return (str(ticker), str(name), factors, current)
-
-    # pykrx는 GIL 구간이 있어 workers=8 이상은 효과 감소 — 8로 제한
-    import concurrent.futures as _cf
-    workers = min(8, n_universe)
-    with _cf.ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(_score_one, pair): pair for pair in universe}
-        done = 0
-        for fut in _cf.as_completed(futs):
-            done += 1
-            if done % 25 == 0:
-                log.info(f"  진행 {done}/{n_universe} ({100*done/n_universe:.0f}%)")
-            result = fut.result()
-            if result is not None:
-                raw_results.append(result)
-
-    log.info(f"OHLCV fetch 완료 — {len(raw_results)}/{n_universe} 종목 점수 산출 가능")
-    if not raw_results:
-        log.info("recommend: raw_results 비어있음 — universe ohlcv 부족 추정")
-        return []
-
-    # universe 안 z-score 정규화
-    z_arrays: dict[str, list] = {}
-    for f in SCORING_FACTORS:
-        z_arrays[f] = z_score_normalize([r[2].get(f) for r in raw_results])
-
-    scored: list[StockRecommendation] = []
-    for i, (ticker, name, raw_f, cur) in enumerate(raw_results):
-        z_f = {f: z_arrays[f][i] for f in SCORING_FACTORS}
-        comp = combine_factor_scores(z_f, phase_weights)
-        if comp is None:
-            continue
-        scored.append(StockRecommendation(
-            ticker=ticker, name=name,
-            composite_score=comp,
-            raw_factors=dict(raw_f),
-            z_factors=z_f,
-            current_price=cur,
-        ))
-    scored.sort(key=lambda r: r.composite_score, reverse=True)
-    # **자르기 전에 남긴다(2026-09-02).** 예전에는 추천 종목이 텔레그램으로만
-    # 나가고 `quant_rebalance_last.json`에는 chat_id만 남아, 탭 B가 잴 원자료가
-    # 없었다. 선정 아래 같은 수를 대조군으로 함께 남긴다.
-    if log_path is not None:
-        try:
-            import bot_signal_log as _bsl
-            from datetime import datetime as _dt
-            _bsl.log_ranked("quant", scored,
-                            at=_dt.now().strftime("%Y-%m-%dT%H:%M:%S"),
-                            top_n=int(top_n), path=log_path, phase=phase,
-                            score_of=lambda r: r.composite_score,
-                            extra_of=lambda r: {"주도": max(r.z_factors,
-                                                          key=lambda f: r.z_factors[f])
-                                                if r.z_factors else None})
-        except Exception as e:                                  # noqa: BLE001
-            log.warning(f"봇 신호 기록 실패(무시): {e}")
-    return scored[:top_n]
+    return recs
 
 
 def format_recommendations(
@@ -1199,8 +1613,13 @@ def format_recommendations(
     needs_recheck: bool = False,
     weights: dict | None = None,
     snapshot_text: str | None = None,
+    coverage: dict | None = None,
 ) -> str:
-    """텔레그램/웹 UI 출력 텍스트. snapshot_text 있으면 헤더에 첨부."""
+    """텔레그램/웹 UI 출력 텍스트. snapshot_text 있으면 헤더에 첨부.
+
+    coverage(선택): `recommend_with_coverage`의 커버리지 — 몇 종목이 점수를 못
+    받았는지, 시세 기준일, 팩터 결측을 글에 붙인다.
+    """
     emoji = PHASE_EMOJI.get(phase, "")
     lines: list[str] = []
     if snapshot_text:
@@ -1222,6 +1641,9 @@ def format_recommendations(
     lines.append(
         "⚠️ 생존편향 주의 (현재 상장 종목만) — 6개월 paper trading 검증 후 KIS"
     )
+    coverage_text = format_coverage(coverage) if coverage is not None else ""
+    if coverage_text:
+        lines.append(coverage_text)
     lines.append("")
     if not recommendations:
         lines.append("(결과 없음 — universe·가중치·OHLCV 데이터 확인 필요)")

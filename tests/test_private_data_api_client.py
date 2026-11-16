@@ -443,6 +443,37 @@ def test_paper_calculated_results_use_fixed_paths_and_validate_payloads():
     assert all("?" not in url for url in seen)
 
 
+def test_the_client_accepts_what_the_server_actually_computes():
+    """**2026-11-12.** 시험용 응답은 키가 10개였고, 서버가 실제로 내는 것은 12개였다.
+
+    클라이언트는 키 집합이 정확히 같아야 받았으므로 운영에서는 **모든** 성과 응답이
+    형식 오류로 떨어졌다 — Paper UI 로그에 폴백 90건 중 90건. 가짜 응답이 아니라
+    서버가 쓰는 계산 함수의 출력을 그대로 검증한다.
+    """
+    from paper_metrics import compute_performance_stats
+
+    slots = [{"id": 1, "name": "콴텍", "allocation_pct": 0.5},
+             {"id": 2, "name": "키움", "allocation_pct": 0.5}]
+    trades = [
+        {"id": 1, "slot_id": 1, "ticker": "005930", "side": "buy", "quantity": 10,
+         "price": 70_000.0, "fees": 100.0, "executed_at": "2026-06-01 10:00:00"},
+        {"id": 2, "slot_id": 1, "ticker": "005930", "side": "sell", "quantity": 10,
+         "price": 71_000.0, "fees": 100.0, "executed_at": "2026-06-02 10:00:00"},
+    ]
+    performance = compute_performance_stats(
+        slots=slots, trades=trades, positions=[], seed_capital=100_000_000)
+    payload = {"performance": performance, "count": len(performance)}
+    client = PrivateDataClient(
+        token=TOKEN, opener=lambda request, timeout: _Response(payload))
+
+    rows = client.list_paper_performance()
+
+    assert [r["slot_name"] for r in rows] == ["콴텍", "키움"]
+    assert {"trade_sharpe", "seed_trusted", "excluded_n", "raw_total_pnl"} <= set(rows[0])
+    # 거래가 없는 슬롯도 같은 키를 낸다 — 가지마다 모양이 달랐다
+    assert set(rows[0]) == set(rows[1])
+
+
 def test_paper_calculated_results_reject_extra_or_invalid_fields():
     performance = _paper_performance_payload()
     performance["performance"][0]["raw_trades"] = []

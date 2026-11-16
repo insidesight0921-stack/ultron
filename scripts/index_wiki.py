@@ -19,7 +19,6 @@ import json
 import re
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -366,7 +365,7 @@ def quick_search(query: str, k: int = 5) -> None:
 def show_stats() -> None:
     table = connect_table()
     n = table.count_rows()
-    print(f"📊 인덱스 통계")
+    print("📊 인덱스 통계")
     print(f"  - 청크 수: {n}")
     if n > 0:
         # 파일별 청크 수 집계
@@ -374,7 +373,7 @@ def show_stats() -> None:
         files = rows["file"].value_counts()
         print(f"  - 파일 수: {len(files)}")
         print(f"  - 평균 청크/파일: {n/len(files):.1f}")
-        print(f"\n  파일별:")
+        print("\n  파일별:")
         for f, cnt in files.items():
             print(f"    {cnt:3d} chunks  {f}")
 
