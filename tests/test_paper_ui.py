@@ -50,7 +50,7 @@ def client(tmp_path, monkeypatch):
     # 헤더를 하나씩 빼 가며 따로 본다.
     return TestClient(
         paper_ui.app,
-        base_url="http://127.0.0.1:8080",
+        base_url="http://127.0.0.1:8092",
         headers={"X-Paper-CSRF": paper_ui._CSRF_TOKEN},
     )
 
@@ -1042,9 +1042,9 @@ _BUY = {"slot": "콴텍", "ticker": "005930", "name": "삼성전자", "quantity"
 def test_a_rebound_host_is_refused_even_for_reads(client):
     """DNS 리바인딩 — 공격자 도메인이 127.0.0.1로 풀려도 Host는 그 도메인 그대로다."""
     for path in ("/", "/api/health", "/api/paper/positions"):
-        r = client.get(path, headers={"Host": "attacker.example:8080"})
+        r = client.get(path, headers={"Host": "attacker.example:8092"})
         assert r.status_code == 421, path
-    assert client.get("/api/health", headers={"Host": "localhost:8080"}).status_code == 200
+    assert client.get("/api/health", headers={"Host": "localhost:8092"}).status_code == 200
 
 
 def test_a_form_post_without_json_content_type_never_reaches_the_handler(client, monkeypatch):
@@ -1084,8 +1084,8 @@ def test_a_post_without_the_page_token_is_refused(client):
 
 def test_a_same_origin_json_post_with_the_token_is_accepted(client):
     r = client.post("/api/paper/buy", json=_BUY,
-                    headers={"Origin": "http://127.0.0.1:8080",
-                             "Referer": "http://127.0.0.1:8080/"})
+                    headers={"Origin": "http://127.0.0.1:8092",
+                             "Referer": "http://127.0.0.1:8092/"})
     assert r.status_code == 200 and r.json()["ok"] is True
 
 
@@ -1134,7 +1134,7 @@ def test_the_bound_address_is_allowed_only_after_main_configures_it(client, monk
     paper_ui._configure_allowed_hosts("100.64.0.7", 9000)
     assert client.get("/api/health", headers=host).status_code == 200
     assert client.get("/api/health", headers={"Host": "127.0.0.1:9000"}).status_code == 200
-    assert client.get("/api/health", headers={"Host": "127.0.0.1:8080"}).status_code == 421
+    assert client.get("/api/health", headers={"Host": "127.0.0.1:8092"}).status_code == 421
 
 
 def test_the_myquant_cache_read_never_scans_and_the_scan_is_a_post(client, monkeypatch, tmp_path):
@@ -1374,7 +1374,7 @@ def test_health_answers_while_a_slow_scan_is_in_flight(client, monkeypatch):
     async def scenario():
         transport = httpx.ASGITransport(app=paper_ui.app)
         async with httpx.AsyncClient(
-                transport=transport, base_url="http://127.0.0.1:8080") as http:
+                transport=transport, base_url="http://127.0.0.1:8092") as http:
             scan = asyncio.create_task(
                 http.get("/api/paper/kium-scan?with_crash_signals=false"))
             for _ in range(300):

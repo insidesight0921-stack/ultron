@@ -17,7 +17,7 @@ import research_bot as rb
 
 def test_access_info_has_paper_port():
     out = si.access_info()
-    assert "8080" in out
+    assert "8092" in out
     assert "8090" in out
     assert "8091" in out
     assert "8081" not in out

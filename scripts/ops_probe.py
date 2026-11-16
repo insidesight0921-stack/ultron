@@ -17,7 +17,7 @@
 무엇을 재나:
   - 신선도: 캐시·원장·로그 각각의 "마지막 기록"이 오늘보다 몇 **평일** 뒤처졌나.
     휴장일을 평일로 세므로 연휴 뒤엔 한두 날 과장된다 → 문턱은 항목마다 그만큼 여유.
-  - 생존: 8080·8090·8091 health를 127.0.0.1로 호출(2초).
+  - 생존: Paper UI(8092)·8090·8091 health를 127.0.0.1로 호출(2초).
   - 소유자: `lsof`로 그 포트를 듣는 프로세스 수 — 2026-09-09에 리스너 3개가 2주간
     겹쳐 있었다(java·정체불명 python·paper_ui).
   - 종료코드: `launchctl list`에서 이 프로젝트 라벨의 마지막 종료 코드 ≠ 0.
@@ -109,10 +109,12 @@ except Exception as _exc:  # noqa: BLE001
         {"name": "신선도 계약표", "kind": "broken", "root": "shareable", "max_lag": 0,
          "detail": f"series_cache 로드 실패 — {type(_exc).__name__}: {str(_exc)[:80]}"},)
 
+from service_ports import PAPER_UI_PORT, PRIVATE_API_PORT, SHAREABLE_API_PORT  # noqa: E402
+
 SERVICES = (
-    {"name": "paper_ui", "port": 8080, "path": "/api/health"},
-    {"name": "data_api", "port": 8090, "path": "/health"},
-    {"name": "private_data_api", "port": 8091, "path": "/health"},
+    {"name": "paper_ui", "port": PAPER_UI_PORT, "path": "/api/health"},
+    {"name": "data_api", "port": SHAREABLE_API_PORT, "path": "/health"},
+    {"name": "private_data_api", "port": PRIVATE_API_PORT, "path": "/health"},
 )
 
 

@@ -2,7 +2,7 @@
 """
 Paper Trading UI — 5단계 검증 사이트 골격 (v3.18 MVP).
 
-브라우저 http://localhost:8080.
+브라우저 http://localhost:8092 (2026-11-16 8080에서 이동 — service_ports 참고).
 
 기능 (MVP):
 - 슬롯별 자본·포지션 대시보드
@@ -22,7 +22,7 @@ Paper Trading UI — 5단계 검증 사이트 골격 (v3.18 MVP).
 - `import paper_ui`는 .env·DB를 건드리지 않는다. 시드·쓰기 런타임은 main()이 한다.
 
 사용:
-    python paper_ui.py                   # 기본: localhost:8080
+    python paper_ui.py                   # 기본: localhost:8092
     # 원격 접속은 인증을 적용한 뒤 Tailscale IPv4를 명시적으로 지정한다.
     python paper_ui.py --host <Tailscale IPv4>
 """
@@ -78,6 +78,7 @@ def _load_env_when_run_as_service() -> None:
 _load_env_when_run_as_service()
 
 sys.path.insert(0, str(PROJECT / "scripts"))
+from service_ports import PAPER_UI_PORT  # noqa: E402
 from storage_paths import PATHS  # noqa: E402
 import paper_db as pdb  # noqa: E402
 from private_data_api_client import (  # noqa: E402
@@ -223,7 +224,7 @@ _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 
 
-def _allowed_hosts_for(host: str = "127.0.0.1", port: int = 8080) -> frozenset[str]:
+def _allowed_hosts_for(host: str = "127.0.0.1", port: int = PAPER_UI_PORT) -> frozenset[str]:
     """허용할 Host 헤더 값. 루프백 두 이름 + 실제로 묶은 주소, 포트 있는 꼴과 없는 꼴."""
     names = {*_LOOPBACK_HOSTS}
     bound = str(host or "").strip().lower()
@@ -269,7 +270,7 @@ def _request_rejection(method: str, path: str, headers: dict[str, str]) -> tuple
     if method.upper() not in _STATE_CHANGING_METHODS:
         return None
     # Referer는 **쓰기에서만** 본다. 읽기에서까지 보면 텔레그램 알림의
-    # `http://localhost:8080` 링크를 눌러 들어오는 정상 접속이 막힌다.
+    # `http://localhost:8092` 링크를 눌러 들어오는 정상 접속이 막힌다.
     referer = headers.get("referer")
     if origin is None and referer is not None and not _is_own_origin(referer):
         return 403, "다른 출처(Referer)의 요청은 받지 않습니다"
@@ -1671,7 +1672,7 @@ async def health():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--port", type=int, default=PAPER_UI_PORT)
     args = parser.parse_args()
 
     # 로깅을 먼저 잡는다 — 잠금 사유가 형식 없는 stderr 한 줄로 묻히지 않게.

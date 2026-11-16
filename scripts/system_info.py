@@ -25,10 +25,12 @@ PROJECT = Path(__file__).resolve().parent.parent
 CACHE_DIR = PATHS.private_state_dir
 LOG_DIR = PATHS.logs_dir
 
-# 접속 정보 (paper_ui.py 기본 포트와 동기화)
-PAPER_PORT = 8080
-DATA_API_PORT = 8090
-PRIVATE_DATA_API_PORT = 8091
+# 접속 정보 — 포트는 service_ports 한 곳에서 정한다
+from service_ports import (  # noqa: E402
+    PAPER_UI_PORT as PAPER_PORT,
+    PRIVATE_API_PORT as PRIVATE_DATA_API_PORT,
+    SHAREABLE_API_PORT as DATA_API_PORT,
+)
 
 # 상시 실행 서비스 (agent_services.sh LABEL_* 와 동기화)
 SERVICES = [

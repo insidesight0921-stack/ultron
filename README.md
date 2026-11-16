@@ -40,7 +40,7 @@ Telegram (user_id 화이트리스트)
        ├─ coding_bot      로컬 Qwen2.5-Coder 32B ↔ Claude API 하이브리드 (키 없으면 자동 로컬 폴백)
        └─ agent_bot       위 도구를 ReAct 루프로 연쇄 호출하는 다단계 오케스트레이터
 
-Paper Trading (paper_db · paper_ui :8080)   슬롯 분리 모델(콴텍/키움/IPO/마이퀀트) 가상 매매 · 자산곡선 · 손익 통계
+Paper Trading (paper_db · paper_ui :8092)   슬롯 분리 모델(콴텍/키움/IPO/마이퀀트) 가상 매매 · 자산곡선 · 손익 통계
   rebalance_exec     키움 주간·콴텍 월간 승인 실행의 공용 흐름(청산 → 예산 → 관문 → 체결가 확정 → 기록)
   paper_ui_static/   화면(HTML·CSS·JS). paper_ui.py는 API와 요청 출처 검사(Host·Origin·토큰)만 가진다
   ledger_invariants  원장이 스스로와 맞는지 재는 검사(ops_probe가 주기적으로 부른다)
@@ -95,7 +95,7 @@ python scripts/check_env.py     # 키·모델·경로 점검
 
 python scripts/index_wiki.py            # vault → LanceDB 색인
 python scripts/telegram_bot.py          # 봇 시작
-python scripts/paper_ui.py              # http://127.0.0.1:8080
+python scripts/paper_ui.py              # http://127.0.0.1:8092
 bash scripts/agent_services.sh          # 8090/8091 launchd 등록 (상시 운영용)
 ```
 

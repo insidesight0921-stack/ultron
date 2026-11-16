@@ -23,6 +23,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
+from service_ports import PAPER_UI_URL
+
 _log = logging.getLogger("rebalance_exec")
 
 
@@ -116,7 +118,7 @@ KIUM = Strategy(
     start_text=lambda period, n, cap: (
         f"⏳ {period} 키움봇 실행 중... ({n}종목, 자본 {cap:,.0f}원)"),
     done_title=lambda period: f"✅ {period} 키움봇 paper 완료",
-    footer="📊 http://localhost:8080 → 📊 키움봇 신호 탭",
+    footer=f"📊 {PAPER_UI_URL} → 📊 키움봇 신호 탭",
     sell_notes=lambda period, pnl: f"[AUTO] {period} 키움봇 청산 (pnl {pnl:.1f}%)",
     buy_notes=lambda period: f"[AUTO] {period} 키움봇",
     sold_suffix=_kium_sold_suffix,
@@ -132,7 +134,7 @@ QUANT = Strategy(
     show_kept=True,
     start_text=lambda period, n, cap: f"⏳ {period} 리밸런싱 실행 중... ({n}종목)",
     done_title=lambda period: f"✅ {period} 콴텍봇 paper 리밸런싱 완료",
-    footer="📊 http://localhost:8080 → 🌐 콴텍봇 탭",
+    footer=f"📊 {PAPER_UI_URL} → 🌐 콴텍봇 탭",
     sell_notes=lambda period, pnl: f"[AUTO] {period} 콴텍봇 퇴출청산",
     buy_notes=lambda period: f"[AUTO] {period} 콴텍봇 신규",
     sold_suffix=lambda pnl, in_recs: "",

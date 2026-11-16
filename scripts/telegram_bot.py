@@ -91,6 +91,7 @@ import telegram_notify  # noqa: E402  # v3.56 기동 실패 알림(봇과 독립
 import tg_send as _tg  # noqa: E402  # 공용 발송(분할·평문 재발송·성공 집계)
 import tg_guard as _guard  # noqa: E402  # 핸들러 진입 가드(화이트리스트·빈 메시지)
 import rebalance_exec as _rx  # noqa: E402  # 승인 실행 흐름(키움·콴텍 공용)
+from service_ports import PAPER_UI_URL  # noqa: E402
 from tg_send import TELEGRAM_MAX, split_for_telegram  # noqa: E402,F401  (기존 이름 유지)
 from kium_bot import run as kium_run, scan_universe as kium_scan  # noqa: E402
 from quant_bot import (
@@ -4404,7 +4405,7 @@ async def handle_ipo_paper_callback(
         f"✅ {week_key} IPO봇 paper 구독 완료\n"
         f"IPO 슬롯 자본 {slot_cap:,.0f}원 / {len(hot)}종목 균등\n\n"
         + sep.join(lines_result)
-        + "\n\n📊 http://localhost:8080 → 🏷️ IPO봇 탭"
+        + f"\n\n📊 {PAPER_UI_URL} → 🏷️ IPO봇 탭"
     )
     for part in split_for_telegram(result_msg):
         await query.message.reply_text(part, disable_web_page_preview=True)

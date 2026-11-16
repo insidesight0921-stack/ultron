@@ -9,7 +9,7 @@
 #   2. ai-agent.private-data-api : http://127.0.0.1:8091 인증 Private API
 #   3. ai-agent.watch-raw : raw/ 폴더 자동 감시 → 정제 → 인덱싱
 #   4. ai-agent.telegram  : 텔레그램 봇 (3단계, 폰에서 RAG 질의)
-#   5. ai-agent.paper     : http://localhost:8080 paper trading 사이트 (5단계, v3.18~)
+#   5. ai-agent.paper     : http://localhost:8092 paper trading 사이트(2026-11-16 8080→8092, scripts/service_ports.py와 같아야 한다) (5단계, v3.18~)
 #   6. ai-agent.weekly-kium-scan : 매주 월요일 09:00 모멘텀 스캔 + 텔레그램 푸시 (v3.24~)
 #   7. ai-agent.market-data-collector : 매일 16:20 공개 시장 데이터 캐시 갱신
 #
@@ -290,7 +290,7 @@ write_plist_paper() {
         <string>--host</string>
         <string>127.0.0.1</string>
         <string>--port</string>
-        <string>8080</string>
+        <string>8092</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -834,7 +834,7 @@ cmd_install() {
     echo "🎉 설치 완료. 부팅/로그인 시 자동 시작됩니다."
     echo ""
     if [ -f "$PLIST_PAPER" ]; then
-        echo "  Paper:  http://localhost:8080"
+        echo "  Paper:  http://localhost:8092"
     fi
     echo "  Data API: http://127.0.0.1:8090"
     echo "  Private API: http://127.0.0.1:8091 (Bearer 인증 필요)"
@@ -1008,7 +1008,7 @@ cmd_status() {
 
     echo ""
     if [ -f "$PLIST_PAPER" ]; then
-        echo "📍 Paper:  http://localhost:8080"
+        echo "📍 Paper:  http://localhost:8092"
     fi
     if [ -f "$PLIST_DATA_API" ]; then
         echo "📍 Data API: http://127.0.0.1:8090"
@@ -1016,9 +1016,9 @@ cmd_status() {
     if [ -f "$PLIST_PRIVATE_DATA_API" ]; then
         echo "📍 Private API: http://127.0.0.1:8091 (Bearer 인증 필요)"
     fi
-    # Tailscale 주소는 안내하지 않는다. 8080·8090·8091 모두 127.0.0.1에만 바인딩하므로
-    # `http://<tailscale-ip>:8080`은 열리지 않는다 — 2026-11-12까지 그 주소를 찍고 있었다.
-    # 원격에서 보려면 SSH 터널(`ssh -L 8080:127.0.0.1:8080 <이 Mac>`)을 쓴다.
+    # Tailscale 주소는 안내하지 않는다. 8090·8091·8092 모두 127.0.0.1에만 바인딩하므로
+    # `http://<tailscale-ip>:8092`는 열리지 않는다 — 2026-11-12까지 그 주소를 찍고 있었다.
+    # 원격에서 보려면 SSH 터널(`ssh -L 8092:127.0.0.1:8092 <이 Mac>`)을 쓴다.
     echo "📍 원격 접속: 모든 서비스가 loopback 전용 — Tailscale IP로는 열리지 않음(SSH 터널 사용)"
     echo "📍 로그:   $LOG_DIR/"
 }
@@ -1161,7 +1161,7 @@ cmd_restart_paper() {
     write_plist_paper
     launchctl unload "$PLIST_PAPER" 2>/dev/null || true
     launchctl load "$PLIST_PAPER"
-    echo "✅ Paper UI 재시작: http://127.0.0.1:8080"
+    echo "✅ Paper UI 재시작: http://127.0.0.1:8092"
 }
 
 cmd_restart_telegram() {
@@ -1217,7 +1217,7 @@ AI Agent 서비스 관리
   - Data API: http://127.0.0.1:8090 (로컬 전용, shareable 데이터만)
   - Private API: http://127.0.0.1:8091 (로컬 전용, Bearer 인증)
   - 공개 시장 데이터 수집: 매일 16:20 지수·ticker·factor·universe 캐시 갱신
-  - Paper:  http://localhost:8080  (5단계 검증 사이트, v3.18~)
+  - Paper:  http://localhost:8092  (5단계 검증 사이트, v3.18~)
   - 텔레그램: 봇 채팅창 (.env에 토큰 + user_id 설정 시)
   - 터미널 안 열어도 됨
 EOF

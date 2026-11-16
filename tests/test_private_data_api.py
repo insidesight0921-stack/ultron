@@ -341,7 +341,7 @@ def test_private_api_is_loopback_only_on_distinct_port():
         with pytest.raises(ValueError):
             validate_bind_host(host)
     assert validate_private_port(8091) == 8091
-    for port in (0, 65536, 8080, 8082, 8090, 11434):
+    for port in (0, 65536, 8092, 8082, 8090, 11434):
         with pytest.raises(ValueError):
             validate_private_port(port)
 

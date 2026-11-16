@@ -298,7 +298,7 @@ def test_each_strategy_keeps_its_own_wording(world):
     assert world.notices[0] == "⏳ 2026-W46 키움봇 실행 중... (2종목, 자본 1,000,000원)"
     assert kium.message.startswith(
         "✅ 2026-W46 키움봇 paper 완료\n슬롯: 시험슬롯 (1,000,000원 / 2종목)\n\n")
-    assert kium.message.endswith("\n\n📊 http://localhost:8080 → 📊 키움봇 신호 탭")
+    assert kium.message.endswith("\n\n📊 http://localhost:8092 → 📊 키움봇 신호 탭")
     assert world.sells[0]["notes"] == "[AUTO] 2026-W46 키움봇 청산 (pnl -5.0%)"
 
 
@@ -307,7 +307,7 @@ def test_quant_wording(world):
     assert world.notices[0] == "⏳ 2026-11 리밸런싱 실행 중... (2종목)"
     assert quant.message.startswith(
         "✅ 2026-11 콴텍봇 paper 리밸런싱 완료\n슬롯: 시험슬롯 (1,000,000원 / 2종목)\n\n")
-    assert quant.message.endswith("\n\n📊 http://localhost:8080 → 🌐 콴텍봇 탭")
+    assert quant.message.endswith("\n\n📊 http://localhost:8092 → 🌐 콴텍봇 탭")
     assert world.sells[0]["notes"] == "[AUTO] 2026-11 콴텍봇 퇴출청산"
 
 

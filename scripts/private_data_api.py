@@ -56,6 +56,7 @@ from private_read_store import (
     list_watchlist_items,
     normalize_chat_id,
 )
+from service_ports import PAPER_UI_PORT, SHAREABLE_API_PORT
 from storage_paths import PATHS
 
 # 이 서비스에는 로그가 없었다(access log는 토큰이 섞일 수 있어 끈다). 그래서 저장소
@@ -68,7 +69,8 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8091
 API_VERSION = "v1"
 TOKEN_ENV = "AI_AGENT_PRIVATE_API_TOKEN"
-RESERVED_SERVICE_PORTS = {8080, 8082, 8090, 11434}
+# 8091이 다른 서비스 포트에 뜨지 않게 막는다. 8082는 Tapnow, 11434는 Ollama.
+RESERVED_SERVICE_PORTS = {PAPER_UI_PORT, 8082, SHAREABLE_API_PORT, 11434}
 MAX_WRITE_REQUEST_BYTES = MAX_PAYLOAD_BYTES + 4_096
 
 
