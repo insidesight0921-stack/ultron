@@ -181,12 +181,14 @@ def test_kium_scan_includes_weight_when_crash_on(client, monkeypatch):
     assert "bond_weight" in d["weight"]
 
 
-def test_kium_scan_high_vkospi_reduces_equity(client, monkeypatch):
+def test_kium_scan_high_vkospi_reduces_equity(client, monkeypatch, tmp_path):
     # 임계값은 실측에서 오므로 하드코딩하지 않는다(kium_bot.VKOSPI_HIGH).
     import sys
     from pathlib import Path as _P
     sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "scripts"))
     import kium_bot as _kb
+    # 운영 승인 원장이 아니라 코드 초기값 기준으로 판정한다(원장이 있으면 상단이 달라진다).
+    monkeypatch.setattr(_kb, "VKOSPI_LEDGER_FILE", tmp_path / "no_vkospi_ledger.json")
     _stub_kium(monkeypatch, vkospi_value=_kb.VKOSPI_HIGH + 1)
     r = client.get("/api/paper/kium-scan?top_n=2&with_crash_signals=true")
     d = r.json()

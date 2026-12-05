@@ -62,11 +62,16 @@
 - [x] Mac `.venv` 전체 테스트 — 4 failed(기존) / 3781 passed
 - [x] `agent_services.sh restart` → `status` 정상
 - [x] `get_market_ticker_name` 영문 코드 이름 정상
-- [ ] kium VKOSPI 밴드 테스트 3개 실패(`mid` vs `high`, 0.5 vs 0.4) — 수정 전부터. 임계값 변경 후 테스트 미갱신 추정(미확인)
-- [ ] end-to-end 수집 테스트가 주말에 실패 — 테스트의 `today`가 토요일이면 지수 `last`와 어긋남(테스트 쪽 문제로 추정, 미확인)
+- [x] kium VKOSPI 밴드 테스트 3개 — 원인: 테스트가 **운영 승인 원장**(`data/private/state/vkospi_thresholds.json`, 11/30 승인 상단 62.8)을 읽음. `VKOSPI_HIGH+1`=61.6이 'mid'. 테스트에서 원장 경로를 tmp로 격리해 해결(운영 코드 무변경)
+- [x] end-to-end 수집 테스트 주말 실패 — 원인: VKOSPI는 영업일만 남아 토요일엔 last=금요일(stale 0, 정상 동작). 단언을 `last <= today and stale 0` + KOSPI는 today로 수정
 - [ ] pykrx를 collector 밖에서 직접 부르면 `로그인 ID`가 stdout에 찍힌다(collector는 `quiet_output`으로 막음)
 - [ ] `status`에서 paper 줄이 `PID - / - / 7067`로 깨져 표시 — 표시 문제로 보임(미확인)
 - [ ] `kium_bot.fetch_universe()`는 여전히 `today`로 직접 조회한다 — Data API universe의 `as_of != today`면 새로 조회. 주말 수동 스캔 시 빈 응답 가능(미확인, 이번 범위 밖)
 - [ ] 12/5 17:12 launchd collector 실패(KRX 시간 초과 + KeyError) vs 수동 성공 차이
 - [ ] paper-monthly-report 12/1 -9(SIGKILL) 원인
 - [ ] 12/7(월) 09:00 weekly-kium-scan, 16:20 정기 수집 정상 여부
+
+## 7. push 중 발견 (pre-push 훅)
+- `git push`가 pre-push 훅(`githooks/pre-push`: pytest + ruff)에서 위 4개 기존 실패로 막힘 → `--no-verify` 대신 테스트를 고치는 쪽을 선택.
+- 배운 점: **테스트가 운영 데이터를 읽으면 운영에서 값이 승인되는 날 테스트가 깨진다.** kium 테스트는 11/30 임계값 승인 직후부터 실패했다. 모듈 상수를 기대값으로 쓰는 테스트는 그 상수를 덮어쓰는 외부 입력(원장·설정 파일)을 함께 격리해야 한다.
+- 수정 후(리눅스 VM): 2 failed / 3782 passed — 남은 2개는 Mac에서 통과하는 환경 차이(Codex MCP 설정, 스케줄 DB 스키마).

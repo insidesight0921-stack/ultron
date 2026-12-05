@@ -758,7 +758,9 @@ def test_the_scheduled_entry_point_collects_every_dataset_end_to_end(tmp_path, m
     for row in out:
         by.setdefault(row["dataset"], []).append(row)
     assert {r["name"] for r in by["market_index"]} == {"KOSPI", "VKOSPI"}
-    assert all(r["last"] == today and r["stale_weekdays"] == 0 for r in by["market_index"])
+    # VKOSPI는 영업일만 남는다 — 주말에 돌리면 last가 금요일이다(stale 0이면 정상).
+    assert all(r["last"] <= today and r["stale_weekdays"] == 0 for r in by["market_index"])
+    assert next(r for r in by["market_index"] if r["name"] == "KOSPI")["last"] == today
     assert by["flow"][0]["last"] == today and by["vix"][0]["last"] == today
     assert by["ticker_map"][0]["rows"] == 3
     assert {r["market"] for r in by["factors"]} == {"KOSPI", "KOSDAQ"}

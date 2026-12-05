@@ -23,6 +23,17 @@ from data_api_client import DataAPIUnavailable
 
 
 @pytest.fixture(autouse=True)
+def _isolate_vkospi_threshold_ledger(tmp_path, monkeypatch):
+    """운영 승인 원장(data/private/state/vkospi_thresholds.json)을 읽지 않는다.
+
+    테스트는 `kb.VKOSPI_HIGH + 1`처럼 코드 초기값 기준으로 쓰여 있는데, 원장이 있으면
+    승인된 값(2026-11-30: 상단 62.8)이 이긴다 → 61.6이 'mid'로 판정돼 실패했다.
+    원장을 직접 시험하는 테스트는 이 경로를 다시 덮어쓴다.
+    """
+    monkeypatch.setattr(kb, "VKOSPI_LEDGER_FILE", tmp_path / "no_vkospi_ledger.json")
+
+
+@pytest.fixture(autouse=True)
 def _clear_cache():
     kb._UNIVERSE_CACHE.clear()
     yield
