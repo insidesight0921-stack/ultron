@@ -156,6 +156,72 @@ def test_collect_universe_filters_and_owns_cache_write(tmp_path):
     assert not target.with_suffix(".json.tmp").exists()
 
 
+def test_collect_universe_falls_back_to_previous_trading_day_on_weekend(tmp_path):
+    """토요일(20261205)엔 KRX가 빈 구성종목을 준다 → 금요일(20261204)로 저장한다."""
+    calls = []
+
+    def fetcher(market, date):
+        calls.append(date)
+        return [("005930", "삼성전자"), ("0126Z0", "삼성에피스홀딩스")] if date == "20261204" else []
+
+    as_of, instruments = collector.collect_latest_universe(
+        "KOSPI200", as_of="20261205", cache_dir=tmp_path, fetcher=fetcher)
+
+    assert as_of == "20261204"
+    assert calls == ["20261205", "20261204"]
+    assert instruments == [("005930", "삼성전자"), ("0126Z0", "삼성에피스홀딩스")]
+    assert (tmp_path / "universe_KOSPI200_20261204.json").exists()
+    assert not (tmp_path / "universe_KOSPI200_20261205.json").exists()
+    # 기존 진입점도 같은 보정을 탄다
+    assert collector.collect_universe(
+        "KOSPI200", as_of="20261206", cache_dir=tmp_path, fetcher=fetcher) == instruments
+
+
+def test_collect_universe_uses_same_date_rule_as_factor_snapshot():
+    """universe와 factor는 같은 날짜 후보 함수를 쓴다(직전 거래일 규칙 하나)."""
+    assert collector.recent_date_candidates("20261205", 2) == ["20261205", "20261204", "20261203"]
+    with pytest.raises(ValueError):
+        collector.recent_date_candidates("20261205", 32)
+
+
+def test_collect_universe_gives_up_after_lookback_without_writing(tmp_path):
+    with pytest.raises(collector.MarketCollectionError):
+        collector.collect_latest_universe(
+            "KOSPI200", as_of="20261205", cache_dir=tmp_path,
+            fetcher=lambda market, date: [], max_lookback_days=3)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_collect_universe_does_not_mask_fetch_errors_as_holidays(tmp_path):
+    """시간 초과 같은 수집 오류는 이전 날짜로 넘어가지 않고 그대로 올린다."""
+    calls = []
+
+    def fetcher(market, date):
+        calls.append(date)
+        raise collector.MarketCollectionError("pykrx:universe timeout")
+
+    with pytest.raises(collector.MarketCollectionError, match="timeout"):
+        collector.collect_latest_universe(
+            "KOSPI200", as_of="20261205", cache_dir=tmp_path, fetcher=fetcher)
+    assert calls == ["20261205"]
+
+
+def test_collect_all_public_reports_resolved_universe_date(tmp_path, monkeypatch):
+    skip = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("skip"))  # noqa: E731
+    monkeypatch.setattr(collector, "collect_all", lambda root: [])
+    for name in ("collect_flow_daily", "collect_vix_daily", "collect_ticker_map",
+                 "collect_factor_snapshot"):
+        monkeypatch.setattr(collector, name, skip)
+    monkeypatch.setattr(collector, "collect_latest_universe",
+                        lambda market, **k: ("20261204", [("0009K0", "에임드바이오")]))
+
+    out = collector.collect_all_public(root=tmp_path)
+
+    universe = [row for row in out if row.get("dataset") == "universe"]
+    assert {row["market"] for row in universe} == {"KOSPI200", "KOSDAQ150", "KOSPI200+KOSDAQ150"}
+    assert all(row["as_of"] == "20261204" and row["rows"] == 1 for row in universe)
+
+
 def test_collect_ohlcv_keeps_public_series_and_owns_cache_write(tmp_path):
     frame = pd.DataFrame(
         {"Close": [70000, 71000], "Volume": [1, 2]},
@@ -520,7 +586,7 @@ def test_a_failing_flow_collection_does_not_break_the_public_run(monkeypatch, tm
     monkeypatch.setattr(collector, "collect_ticker_map", lambda **k: {"005930": "삼성전자"})
     monkeypatch.setattr(collector, "collect_factor_snapshot",
                         lambda m, **k: (_ for _ in ()).throw(RuntimeError("skip")))
-    monkeypatch.setattr(collector, "collect_universe",
+    monkeypatch.setattr(collector, "collect_latest_universe",
                         lambda m, **k: (_ for _ in ()).throw(RuntimeError("skip")))
     monkeypatch.setattr(collector, "collect_flow_daily",
                         lambda **k: (_ for _ in ()).throw(RuntimeError("KRX 로그인 실패")))
@@ -564,7 +630,7 @@ def test_a_failing_vix_collection_does_not_break_the_public_run(monkeypatch, tmp
     monkeypatch.setattr(collector, "collect_ticker_map", lambda **k: {"005930": "삼성전자"})
     monkeypatch.setattr(collector, "collect_factor_snapshot",
                         lambda m, **k: (_ for _ in ()).throw(RuntimeError("skip")))
-    monkeypatch.setattr(collector, "collect_universe",
+    monkeypatch.setattr(collector, "collect_latest_universe",
                         lambda m, **k: (_ for _ in ()).throw(RuntimeError("skip")))
     monkeypatch.setattr(collector, "collect_flow_daily",
                         lambda **k: {"dataset": "flow", "last": None, "stale_weekdays": None})
@@ -605,7 +671,7 @@ def test_a_failing_index_collection_does_not_break_the_public_run(monkeypatch, t
     monkeypatch.setattr(collector, "collect_ticker_map", lambda **k: {"005930": "삼성전자"})
     monkeypatch.setattr(collector, "collect_factor_snapshot",
                         lambda m, **k: (_ for _ in ()).throw(RuntimeError("skip")))
-    monkeypatch.setattr(collector, "collect_universe",
+    monkeypatch.setattr(collector, "collect_latest_universe",
                         lambda m, **k: (_ for _ in ()).throw(RuntimeError("skip")))
 
     out = collector.collect_all_public(root=tmp_path)

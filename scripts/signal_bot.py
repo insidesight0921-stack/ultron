@@ -28,6 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from krx_ticker import is_krx_ticker
 from storage_paths import PATHS
 
 log = logging.getLogger("signal_bot")
@@ -617,7 +618,8 @@ def parse_watchlist_from_wiki(md_text: str) -> list:
         code = code.strip()
         if not code or code == "-":
             continue
-        is_etf = code.isdigit() and len(code) == 6
+        # KRX 코드(영문 혼합 포함)면 KRX 경로, 아니면(SPY·^VIX·GC=F 등) yfinance 티커
+        is_etf = is_krx_ticker(code)
         out.append(WatchItem(
             name=name,
             weight=weight,

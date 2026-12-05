@@ -13,6 +13,7 @@ from datetime import datetime
 from math import isfinite
 from pathlib import Path
 
+from krx_ticker import is_krx_ticker
 from paper_metrics import compute_performance_stats
 from storage_paths import PATHS
 
@@ -36,7 +37,7 @@ def _watchlist_item(row: sqlite3.Row) -> dict[str, str]:
     ticker = str(row["ticker"] or "").strip()
     name = " ".join(str(row["name"] or "").split())
     created_at = str(row["created_at"] or "").strip()
-    if len(ticker) != 6 or not ticker.isdigit():
+    if not is_krx_ticker(ticker):
         raise PrivateReadStoreError("watchlist ticker 형식이 올바르지 않습니다.")
     if not name or len(name) > 100:
         raise PrivateReadStoreError("watchlist name 형식이 올바르지 않습니다.")
@@ -268,7 +269,7 @@ def _paper_position(row: sqlite3.Row) -> dict[str, object]:
         or len(slot_name) > 100
     ):
         raise PrivateReadStoreError("paper position 기본 필드가 올바르지 않습니다.")
-    if len(ticker) != 6 or not ticker.isdigit():
+    if not is_krx_ticker(ticker):
         raise PrivateReadStoreError("paper position ticker 형식이 올바르지 않습니다.")
     if name is not None and len(name) > 100:
         raise PrivateReadStoreError("paper position name 형식이 올바르지 않습니다.")
@@ -432,7 +433,7 @@ def _paper_trade(row: sqlite3.Row) -> dict[str, object]:
         or len(slot_name) > 100
     ):
         raise PrivateReadStoreError("paper trade 기본 필드가 올바르지 않습니다.")
-    if len(ticker) != 6 or not ticker.isdigit() or side not in {"buy", "sell"}:
+    if not is_krx_ticker(ticker) or side not in {"buy", "sell"}:
         raise PrivateReadStoreError("paper trade 종목·구분 필드가 올바르지 않습니다.")
     if name is not None and len(name) > 100:
         raise PrivateReadStoreError("paper trade name 형식이 올바르지 않습니다.")

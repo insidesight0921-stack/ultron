@@ -552,6 +552,21 @@ def write_factor_snapshot_cache(
     return target
 
 
+def recent_date_candidates(as_of: str | None, max_lookback_days: int = 7) -> list[str]:
+    """``as_of``(없으면 오늘)부터 하루씩 거슬러 올라간 날짜 후보(YYYYMMDD).
+
+    휴장일(주말·공휴일)에는 KRX가 빈 응답을 준다 — 호출부는 후보를 차례로 시도해
+    **처음으로 데이터가 있는 날**(= 직전 거래일)을 쓴다. factor snapshot과 universe가
+    같은 규칙을 쓴다(2026-12-05: 토요일 universe가 비어 11/20 이후 갱신이 멈췄다).
+    """
+    end_s = normalize_as_of(as_of or datetime.now().strftime("%Y%m%d"))
+    end = datetime.strptime(end_s, "%Y%m%d")
+    lookback = int(max_lookback_days)
+    if not 0 <= lookback <= 31:
+        raise ValueError("max_lookback_days는 0~31 범위여야 합니다.")
+    return [(end - timedelta(days=offset)).strftime("%Y%m%d") for offset in range(lookback + 1)]
+
+
 def collect_factor_snapshot(
     market: str,
     *,
@@ -563,14 +578,7 @@ def collect_factor_snapshot(
 ) -> dict[str, Any]:
     """Collect the most recent trading-day factor snapshot up to ``as_of``."""
     market_n = normalize_exchange_market(market)
-    end_s = normalize_as_of(as_of or datetime.now().strftime("%Y%m%d"))
-    end = datetime.strptime(end_s, "%Y%m%d")
-    lookback = int(max_lookback_days)
-    if not 0 <= lookback <= 31:
-        raise ValueError("max_lookback_days는 0~31 범위여야 합니다.")
-
-    for offset in range(lookback + 1):
-        candidate = (end - timedelta(days=offset)).strftime("%Y%m%d")
+    for candidate in recent_date_candidates(as_of, max_lookback_days):
         market_caps = fetch_market_cap_data(
             candidate, market=market_n, fetcher=cap_fetcher
         )
@@ -595,6 +603,10 @@ def collect_factor_snapshot(
             "market_caps": market_caps,
         }
     raise MarketCollectionError("최근 거래일 factor snapshot을 수집하지 못했습니다.")
+
+
+class EmptyUniverseError(MarketCollectionError):
+    """universe 응답이 비었다(휴장일 등). 직전 날짜로 다시 시도할 수 있는 경우만 뜻한다."""
 
 
 def fetch_universe_data(
@@ -639,7 +651,7 @@ def fetch_universe_data(
         if name_n:
             instruments.append((ticker_n, name_n))
     if not instruments:
-        raise MarketCollectionError("유효한 universe 종목이 없습니다.")
+        raise EmptyUniverseError("유효한 universe 종목이 없습니다.")
     return instruments
 
 
@@ -667,6 +679,29 @@ def write_universe_cache(
     return target
 
 
+def collect_latest_universe(
+    market: str,
+    *,
+    as_of: str | None = None,
+    cache_dir: Path | str = PATHS.shareable_cache_dir,
+    fetcher: Callable[[str, str], list[tuple[str, str]]] | None = None,
+    max_lookback_days: int = 7,
+) -> tuple[str, list[tuple[str, str]]]:
+    """``as_of`` 이하 직전 거래일의 universe를 수집·저장하고 (거래일, 종목)을 돌려준다.
+
+    factor snapshot과 같은 `recent_date_candidates`를 쓴다. 빈 응답(휴장일)만 이전
+    날짜로 넘어가고, 수집 오류(시간 초과 등)는 그대로 올린다.
+    """
+    for candidate in recent_date_candidates(as_of, max_lookback_days):
+        try:
+            instruments = fetch_universe_data(market, candidate, fetcher=fetcher)
+        except EmptyUniverseError:
+            continue
+        write_universe_cache(market, candidate, instruments, cache_dir=cache_dir)
+        return candidate, instruments
+    raise MarketCollectionError("최근 거래일 universe를 수집하지 못했습니다.")
+
+
 def collect_universe(
     market: str,
     *,
@@ -674,9 +709,9 @@ def collect_universe(
     cache_dir: Path | str = PATHS.shareable_cache_dir,
     fetcher: Callable[[str, str], list[tuple[str, str]]] | None = None,
 ) -> list[tuple[str, str]]:
-    as_of_n = normalize_as_of(as_of or datetime.now().strftime("%Y%m%d"))
-    instruments = fetch_universe_data(market, as_of_n, fetcher=fetcher)
-    write_universe_cache(market, as_of_n, instruments, cache_dir=cache_dir)
+    _, instruments = collect_latest_universe(
+        market, as_of=as_of, cache_dir=cache_dir, fetcher=fetcher
+    )
     return instruments
 
 
@@ -1012,12 +1047,14 @@ def collect_all_public(
 
     for market in ("KOSPI200", "KOSDAQ150", "KOSPI200+KOSDAQ150"):
         try:
-            instruments = collect_universe(market, as_of=today, cache_dir=cache_dir)
+            universe_as_of, instruments = collect_latest_universe(
+                market, as_of=today, cache_dir=cache_dir
+            )
             summaries.append(
                 {
                     "dataset": "universe",
                     "market": market,
-                    "as_of": today,
+                    "as_of": universe_as_of,
                     "rows": len(instruments),
                 }
             )

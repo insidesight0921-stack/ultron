@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from krx_ticker import is_krx_ticker
 from private_write_contract import (
     WriteContractError,
     WriteIntent,
@@ -489,8 +490,8 @@ class WatchlistWriteStore:
     @staticmethod
     def _normalize_ticker(value: object) -> str:
         ticker = str(value or "").strip()
-        if len(ticker) != 6 or not ticker.isdigit():
-            raise WriteContractError("invalid_ticker", "ticker must be six digits")
+        if not is_krx_ticker(ticker):
+            raise WriteContractError("invalid_ticker", "ticker must be a 6-character KRX code")
         return ticker
 
     @staticmethod

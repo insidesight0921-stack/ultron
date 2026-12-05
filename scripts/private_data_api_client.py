@@ -16,6 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from krx_ticker import is_krx_ticker
 from private_paper_write_contract import (
     PAPER_TRADE_OPERATIONS,
     normalize_paper_slot_id,
@@ -633,7 +634,7 @@ class PrivateDataClient:
             ticker = item["ticker"]
             name = item["name"]
             created_at = item["created_at"]
-            if not isinstance(ticker, str) or len(ticker) != 6 or not ticker.isdigit():
+            if not is_krx_ticker(ticker):
                 raise PrivateAPIError("watchlist ticker 형식이 올바르지 않습니다.")
             if not isinstance(name, str) or not name.strip() or len(name) > 100:
                 raise PrivateAPIError("watchlist name 형식이 올바르지 않습니다.")
@@ -984,7 +985,7 @@ def _validate_paper_trade_write_result(
     if not _valid_int(result["trade_id"]) or not _valid_int(result["slot_id"]):
         raise PrivateAPIError("Private Paper id 응답이 올바르지 않습니다.")
     ticker = result["ticker"]
-    if not isinstance(ticker, str) or len(ticker) != 6 or not ticker.isdigit():
+    if not is_krx_ticker(ticker):
         raise PrivateAPIError("Private Paper ticker 응답이 올바르지 않습니다.")
     if not _valid_int(result["quantity"]):
         raise PrivateAPIError("Private Paper quantity 응답이 올바르지 않습니다.")
@@ -1067,7 +1068,7 @@ def _validate_schedule_write_result(
 
 
 def _validate_watchlist_ticker(value: object) -> str:
-    if not isinstance(value, str) or len(value) != 6 or not value.isdigit():
+    if not is_krx_ticker(value):
         raise PrivateAPIError("watchlist write ticker 형식이 올바르지 않습니다.")
     return value
 
@@ -1160,7 +1161,7 @@ def _validate_paper_position(item: object) -> dict[str, object]:
     if not _valid_int(item["id"]) or not _valid_int(item["slot_id"]):
         raise PrivateAPIError("paper position id 형식이 올바르지 않습니다.")
     ticker = item["ticker"]
-    if not isinstance(ticker, str) or len(ticker) != 6 or not ticker.isdigit():
+    if not is_krx_ticker(ticker):
         raise PrivateAPIError("paper position ticker 형식이 올바르지 않습니다.")
     name = item["name"]
     if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 100):
@@ -1202,7 +1203,7 @@ def _validate_paper_trade(item: object) -> dict[str, object]:
     if not _valid_int(item["id"]) or not _valid_int(item["slot_id"]):
         raise PrivateAPIError("paper trade id 형식이 올바르지 않습니다.")
     ticker = item["ticker"]
-    if not isinstance(ticker, str) or len(ticker) != 6 or not ticker.isdigit():
+    if not is_krx_ticker(ticker):
         raise PrivateAPIError("paper trade ticker 형식이 올바르지 않습니다.")
     name = item["name"]
     if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 100):

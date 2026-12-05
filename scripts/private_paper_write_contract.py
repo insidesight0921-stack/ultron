@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 from dataclasses import dataclass, field
 
+from krx_ticker import TICKER_RE
 from private_write_contract import WriteContractError, WriteIntent, validate_write_intent
 
 
@@ -20,7 +20,7 @@ MAX_NAME_LENGTH = 200
 MAX_NOTES_LENGTH = 10_000
 MAX_QUANTITY = 2**31 - 1
 MAX_MONEY = 10**15
-_TICKER_RE = re.compile(r"^[0-9]{6}$")
+_TICKER_RE = TICKER_RE
 
 
 @dataclass(frozen=True)
@@ -112,7 +112,7 @@ def _normalize_payload(operation: str, payload: object) -> dict[str, object]:
     slot_id = normalize_paper_slot_id(payload["slot"])
     ticker = payload["ticker"]
     if not isinstance(ticker, str) or _TICKER_RE.fullmatch(ticker.strip()) is None:
-        raise WriteContractError("invalid_paper_ticker", "Paper ticker must be six digits")
+        raise WriteContractError("invalid_paper_ticker", "Paper ticker must be a 6-character KRX code")
     normalized: dict[str, object] = {
         "slot": slot_id,
         "ticker": ticker.strip(),

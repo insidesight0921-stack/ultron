@@ -28,6 +28,32 @@ def test_normalize_ticker_accepts_only_six_digits():
             normalize_ticker(value)
 
 
+@pytest.mark.parametrize("ticker", ["0126Z0", "0009K0", "0220W0", "005930"])
+def test_normalize_ticker_accepts_krx_alphanumeric_codes(ticker):
+    """2026-12: KRX 신규 코드는 첫 자리 숫자 + 숫자·영문 대문자 5자리다."""
+    assert normalize_ticker(ticker) == ticker
+
+
+@pytest.mark.parametrize("ticker", ["12345", "abcdef", "0126z0", "A12345", "0126Z", "0126Z00", "", None])
+def test_normalize_ticker_rejects_non_krx_codes(ticker):
+    with pytest.raises(ValueError, match="6자리"):
+        normalize_ticker(ticker)
+
+
+def test_alphanumeric_ticker_survives_universe_and_ohlcv_cache(tmp_path):
+    """영문 혼합 코드가 universe 캐시와 OHLCV 파일명 필터에서 빠지지 않는다."""
+    root = tmp_path / "shareable"
+    _write_json(root / "cache" / "universe_KOSPI200_20261204.json",
+                [["005930", "삼성전자"], ["0126Z0", "삼성에피스홀딩스"], ["0220W0", "한화머시너리앤서비스홀딩스"]])
+    _write_json(root / "cache" / "ohlcv" / "0009K0_20261204.json", {"close": [1, 2]})
+    store = ShareableStore(root)
+
+    tickers = [row["ticker"] for row in store.latest_universe("KOSPI200")["instruments"]]
+    assert tickers == ["005930", "0126Z0", "0220W0"]
+    assert store.latest_ohlcv("0009K0") == {
+        "ticker": "0009K0", "as_of": "20261204", "series": {"close": [1, 2]}}
+
+
 def test_normalize_query():
     assert normalize_query("  삼성   전자 ") == "삼성 전자"
     with pytest.raises(ValueError):

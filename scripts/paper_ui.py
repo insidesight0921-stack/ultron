@@ -80,6 +80,7 @@ _load_env_when_run_as_service()
 sys.path.insert(0, str(PROJECT / "scripts"))
 from service_ports import PAPER_UI_PORT  # noqa: E402
 from storage_paths import PATHS  # noqa: E402
+from krx_ticker import TICKER_RE  # noqa: E402
 import paper_db as pdb  # noqa: E402
 from private_data_api_client import (  # noqa: E402
     PrivateAPIError,
@@ -349,7 +350,7 @@ def _invalid_json() -> JSONResponse:
 # **고쳐서 받지 않고 거부한다.** 꺾쇠만 지우고 저장하면 사람이 넣은 것과 다른 값이
 # 조용히 남는다. 화면의 출력 이스케이프(`esc()`)와 겹치는 방어다 — 한쪽이 빠져도
 # 다른 쪽이 막는다.
-_TICKER_RE = re.compile(r"[0-9A-Z]{6}")           # KRX 단축코드(영문 혼용 코드 포함)
+_TICKER_RE = TICKER_RE                            # KRX 단축코드(영문 혼용 코드 포함) — krx_ticker가 정한다
 _DATE_RE = re.compile(r"\d{8}|\d{4}-\d{2}-\d{2}")
 _MAX_NAME_LENGTH = 100
 _MAX_NOTES_LENGTH = 1000
@@ -413,7 +414,7 @@ def _clean_quantity(value) -> int:
 def _clean_ticker(value) -> str:
     ticker = value.strip().upper() if isinstance(value, str) else ""
     if _TICKER_RE.fullmatch(ticker) is None:
-        raise _BadInput("종목코드는 6자리(숫자·영문 대문자)여야 합니다")
+        raise _BadInput("종목코드는 6자리(첫 자리 숫자, 나머지 숫자·영문 대문자)여야 합니다")
     return ticker
 
 

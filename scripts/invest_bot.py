@@ -38,6 +38,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 import series_cache as sc
+from krx_ticker import is_krx_ticker
 from storage_paths import PATHS
 from data_api_client import DataAPIError, ShareableDataClient, data_api_enabled
 from market_data_collector import (
@@ -138,7 +139,7 @@ def get_ticker_map(force_refresh: bool = False) -> dict[str, str]:
 
 
 def _resolve_ticker_via_api(query: str) -> tuple[str, str] | None:
-    if query.isdigit() and len(query) == 6:
+    if is_krx_ticker(query):
         item = _DATA_API_CLIENT.get_instrument(query)
         if item is None:
             return None
@@ -155,7 +156,7 @@ def resolve_ticker(query: str) -> tuple[str, str] | None:
     """종목명 또는 티커 → (ticker, name). 못 찾으면 None.
 
     매칭 우선순위:
-      1. 6자리 숫자 티커 직접 입력
+      1. 6자리 KRX 종목코드 직접 입력(영문 혼합 코드 포함, 예: 0126Z0)
       2. 정확한 이름 일치 ('삼성전자')
       3. 부분 일치 ('삼성전자우' 검색 시 '삼성전자' 우선) — 가장 짧은 매치
     """
@@ -172,7 +173,7 @@ def resolve_ticker(query: str) -> tuple[str, str] | None:
             log.warning("Shareable Data API 조회 실패 — 기존 캐시 경로 사용: %s", exc)
 
     # 1. 티커 형식
-    if q.isdigit() and len(q) == 6:
+    if is_krx_ticker(q):
         try:
             tmap = get_ticker_map()
         except Exception as e:

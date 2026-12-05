@@ -2,6 +2,7 @@
 """Default-disabled watchlist consumer executor for Private API writes."""
 from __future__ import annotations
 
+from krx_ticker import is_krx_ticker
 from private_data_api_client import PrivateDataClient
 from private_write_consumer import ApprovalWriteExecutor, WriteExecutionResult
 from telegram_write_identity import (
@@ -62,8 +63,8 @@ class WatchlistWriteExecutor(ApprovalWriteExecutor):
     @staticmethod
     def _payload(action: str, ticker: object, name: object) -> dict[str, object]:
         ticker_n = str(ticker or "").strip()
-        if len(ticker_n) != 6 or not ticker_n.isdigit():
-            raise ValueError("ticker must be six digits")
+        if not is_krx_ticker(ticker_n):
+            raise ValueError("ticker must be a 6-character KRX code")
         if action == "remove":
             return {"ticker": ticker_n}
         name_n = " ".join(str(name or "").split())

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
+from krx_ticker import TICKER_FORMAT_HINT, is_krx_ticker
 from storage_paths import PATHS
 
 DEFAULT_DB_PATH = PATHS.watchlist_db
@@ -28,8 +29,8 @@ class WatchlistItem:
 
 def _normalize_ticker(ticker: str) -> str:
     value = str(ticker or "").strip()
-    if len(value) != 6 or not value.isdigit():
-        raise ValueError("ticker는 6자리 숫자여야 합니다.")
+    if not is_krx_ticker(value):
+        raise ValueError(f"ticker는 {TICKER_FORMAT_HINT}여야 합니다.")
     return value
 
 

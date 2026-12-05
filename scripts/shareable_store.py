@@ -12,12 +12,13 @@ import re
 from pathlib import Path
 from typing import Any
 
+from krx_ticker import TICKER_FORMAT_HINT, TICKER_PATTERN, TICKER_RE
 from storage_paths import PATHS
 
 
-_TICKER_RE = re.compile(r"^[0-9]{6}$")
+_TICKER_RE = TICKER_RE
 _TICKER_MAP_RE = re.compile(r"^ticker_map_([0-9]{8})[.]json$")
-_OHLCV_RE = re.compile(r"^([0-9]{6})_([0-9]{8})[.]json$")
+_OHLCV_RE = re.compile(rf"^({TICKER_PATTERN})_([0-9]{{8}})[.]json$")
 _FACTOR_RE = re.compile(r"^factor_snapshot_(KOSPI|KOSDAQ)_([0-9]{8})[.]json$")
 _VALID_MARKETS = {"KOSPI200", "KOSDAQ150", "KOSPI200+KOSDAQ150"}
 _VALID_EXCHANGE_MARKETS = {"KOSPI", "KOSDAQ"}
@@ -37,7 +38,7 @@ class ShareableNotFound(ShareableStoreError):
 def normalize_ticker(ticker: str) -> str:
     value = str(ticker or "").strip()
     if not _TICKER_RE.fullmatch(value):
-        raise ValueError("ticker는 6자리 숫자여야 합니다.")
+        raise ValueError(f"ticker는 {TICKER_FORMAT_HINT}여야 합니다.")
     return value
 
 
