@@ -121,3 +121,23 @@ def test_status_does_not_advertise_an_unreachable_tailscale_url():
         begin = SCRIPT.index(plist)
         block = SCRIPT[begin:SCRIPT.index("\nEOF", begin)]
         assert "<string>127.0.0.1</string>" in block
+
+
+def test_wiki_index_runs_daily_and_is_managed():
+    """wiki 인덱싱(2026-12-17): 성과·직접 작성 노트가 RAG에서 빠지지 않게 매일 증분 인덱싱."""
+    assert 'LABEL_WIKI_INDEX="com.hyunjun.ai-agent.wiki-index"' in SCRIPT
+    plist = SCRIPT[SCRIPT.index("write_plist_wiki_index()") : SCRIPT.index("write_plist_paper_monthly()")]
+    assert '"${SCRIPTS}/index_wiki.py"' in plist
+    assert '"${SCRIPTS}/build_vault_index.py"' in plist
+    # index.md는 이미 있을 때만 갱신 (병합 전 main에 새 파일을 만들지 않음)
+    assert 'if [ -f "${VAULT}/index.md" ]' in plist
+    # 인덱싱 실패 코드가 status에 드러나야 한다 (heredoc 안에서 이스케이프)
+    assert "rc=\\$?" in plist and "exit \\$rc" in plist
+    # XML 특수문자(& <)를 셸 명령에 쓰지 않는다
+    cmd = plist[plist.index("<string>-c</string>") : plist.index("</array>")]
+    assert "&&" not in cmd and "<string>\"" in cmd
+    assert "<key>Hour</key>\n        <integer>17</integer>" in plist
+    for snippet in ('write_plist_wiki_index\n', 'launchctl load "$PLIST_WIKI_INDEX"',
+                    'launchctl unload "$PLIST_WIKI_INDEX"', 'LABELS+=("$LABEL_WIKI_INDEX")',
+                    '"$PLIST_WIKI_INDEX"\n    echo "  ✅ plist 파일 삭제"'):
+        assert snippet in SCRIPT, snippet
