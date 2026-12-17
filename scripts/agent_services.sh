@@ -13,6 +13,7 @@
 #   6. ai-agent.weekly-kium-scan : 매주 월요일 09:00 모멘텀 스캔 + 텔레그램 푸시 (v3.24~)
 #   7. ai-agent.market-data-collector : 매일 16:20 공개 시장 데이터 캐시 갱신
 #   8. ai-agent.wiki-index : 매일 17:30 wiki RAG 증분 인덱싱 + vault index.md 재생성
+#   9. ai-agent.exit-policy-report : 매월 1일 17:20 청산 정책 비교(판정만) 리포트
 #
 # 사용:
 #   bash agent_services.sh install     # 최초 설치 + 시작
@@ -53,6 +54,7 @@ LABEL_SIGNAL_REVIEW="com.hyunjun.ai-agent.signal-review"
 LABEL_PAPER_MONTHLY="com.hyunjun.ai-agent.paper-monthly-report"
 LABEL_OPS_PROBE="com.hyunjun.ai-agent.ops-probe"
 LABEL_WIKI_INDEX="com.hyunjun.ai-agent.wiki-index"
+LABEL_EXIT_POLICY="com.hyunjun.ai-agent.exit-policy-report"
 
 PLIST_DATA_API="$LA_DIR/${LABEL_DATA_API}.plist"
 PLIST_PRIVATE_DATA_API="$LA_DIR/${LABEL_PRIVATE_DATA_API}.plist"
@@ -68,6 +70,7 @@ PLIST_SIGNAL_REVIEW="$LA_DIR/${LABEL_SIGNAL_REVIEW}.plist"
 PLIST_PAPER_MONTHLY="$LA_DIR/${LABEL_PAPER_MONTHLY}.plist"
 PLIST_OPS_PROBE="$LA_DIR/${LABEL_OPS_PROBE}.plist"
 PLIST_WIKI_INDEX="$LA_DIR/${LABEL_WIKI_INDEX}.plist"
+PLIST_EXIT_POLICY="$LA_DIR/${LABEL_EXIT_POLICY}.plist"
 
 LOG_DATA_API_OUT="$LOG_DIR/data_api.out.log"
 LOG_DATA_API_ERR="$LOG_DIR/data_api.err.log"
@@ -95,6 +98,8 @@ LOG_OPS_PROBE_OUT="$LOG_DIR/ops_probe.out.log"
 LOG_OPS_PROBE_ERR="$LOG_DIR/ops_probe.err.log"
 LOG_WIKI_INDEX_OUT="$LOG_DIR/wiki_index.out.log"
 LOG_WIKI_INDEX_ERR="$LOG_DIR/wiki_index.err.log"
+LOG_EXIT_POLICY_OUT="$LOG_DIR/exit_policy_report.out.log"
+LOG_EXIT_POLICY_ERR="$LOG_DIR/exit_policy_report.err.log"
 VAULT="$HOME/울트론/obsidian-vault"
 
 mkdir -p "$LA_DIR" "$LOG_DIR"
@@ -694,6 +699,58 @@ write_plist_wiki_index() {
 EOF
 }
 
+write_plist_exit_policy() {
+    # StartCalendarInterval: 매월 1일 17:20 — 청산 정책 비교(판정만) 월간 리포트
+    # 왜(2026-12-17): +20% 익절 vs 트레일링 우선을 국면별로 고르는 B안이 첫 비교에서
+    # 합계는 이겼지만 근거가 3건뿐이었다. 사전 등록한 채택 기준(갈린 거래 ≥20, 합계 차 >0,
+    # 전·후반 1위, 재표집 ≥70%)을 매달 같은 방식으로 재평가한다. 리포트는
+    # reports/exit_policy/에 저장하고, 기준을 충족할 때만 텔레그램. **규칙은 바꾸지 않는다.**
+    # 월간 성과 리포트(17:00) 뒤, wiki 인덱싱(17:30) 앞.
+    cat > "$PLIST_EXIT_POLICY" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${LABEL_EXIT_POLICY}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${PYTHON}</string>
+        <string>${SCRIPTS}/exit_policy_compare.py</string>
+        <string>--report</string>
+        <string>--notify</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Day</key>
+        <integer>1</integer>
+        <key>Hour</key>
+        <integer>17</integer>
+        <key>Minute</key>
+        <integer>20</integer>
+    </dict>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>WorkingDirectory</key>
+    <string>${PROJECT}</string>
+    <key>StandardOutPath</key>
+    <string>${LOG_EXIT_POLICY_OUT}</string>
+    <key>StandardErrorPath</key>
+    <string>${LOG_EXIT_POLICY_ERR}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>LANG</key>
+        <string>ko_KR.UTF-8</string>
+        <key>HOME</key>
+        <string>${HOME}</string>
+    </dict>
+</dict>
+</plist>
+EOF
+}
+
 write_plist_paper_monthly() {
     # StartCalendarInterval: 매월 1일 17:00 — **직전 달**을 집계한다(--last-month).
     # 월초에 도는 이유: 말일에 돌리면 그날 장 마감 뒤 청산분이 빠질 수 있고,
@@ -845,6 +902,11 @@ cmd_install() {
         echo "  ✅ plist 생성: $PLIST_WIKI_INDEX"
     fi
 
+    if [ -f "$SCRIPTS/exit_policy_compare.py" ]; then
+        write_plist_exit_policy
+        echo "  ✅ plist 생성: $PLIST_EXIT_POLICY"
+    fi
+
     if [ -f "$SCRIPTS/ops_probe.py" ]; then
         write_plist_ops_probe
         echo "  ✅ plist 생성: $PLIST_OPS_PROBE"
@@ -921,6 +983,7 @@ cmd_start() {
     [ -f "$PLIST_SIGNAL_REVIEW" ] && launchctl unload "$PLIST_SIGNAL_REVIEW" 2>/dev/null || true
     [ -f "$PLIST_PAPER_MONTHLY" ] && launchctl unload "$PLIST_PAPER_MONTHLY" 2>/dev/null || true
     [ -f "$PLIST_WIKI_INDEX" ] && launchctl unload "$PLIST_WIKI_INDEX" 2>/dev/null || true
+    [ -f "$PLIST_EXIT_POLICY" ] && launchctl unload "$PLIST_EXIT_POLICY" 2>/dev/null || true
     [ -f "$PLIST_OPS_PROBE" ] && launchctl unload "$PLIST_OPS_PROBE" 2>/dev/null || true
     sleep 1
 
@@ -978,6 +1041,10 @@ cmd_start() {
         launchctl load "$PLIST_WIKI_INDEX"
         echo "  ✅ wiki 인덱싱 등록 (매일 17:30, RAG 증분 + index.md)"
     fi
+    if [ -f "$PLIST_EXIT_POLICY" ]; then
+        launchctl load "$PLIST_EXIT_POLICY"
+        echo "  ✅ 청산 정책 비교 리포트 등록 (매월 1일 17:20, 판정만 · 기준 충족 시 텔레그램)"
+    fi
     if [ -f "$PLIST_OPS_PROBE" ]; then
         launchctl load "$PLIST_OPS_PROBE"
         echo "  ✅ 운영 감시 등록 (15분마다, 상태가 바뀔 때만 텔레그램)"
@@ -1025,6 +1092,9 @@ cmd_stop() {
     if [ -f "$PLIST_WIKI_INDEX" ]; then
         launchctl unload "$PLIST_WIKI_INDEX" 2>/dev/null && echo "⏸  wiki 인덱싱 중지" || echo "(wiki 인덱싱 이미 중지됨)"
     fi
+    if [ -f "$PLIST_EXIT_POLICY" ]; then
+        launchctl unload "$PLIST_EXIT_POLICY" 2>/dev/null && echo "⏸  청산 정책 비교 리포트 중지" || echo "(청산 정책 비교 리포트 이미 중지됨)"
+    fi
     if [ -f "$PLIST_OPS_PROBE" ]; then
         launchctl unload "$PLIST_OPS_PROBE" 2>/dev/null && echo "⏸  운영 감시 중지" || echo "(운영 감시 이미 중지됨)"
     fi
@@ -1055,6 +1125,7 @@ cmd_status() {
     [ -f "$PLIST_SIGNAL_REVIEW" ] && LABELS+=("$LABEL_SIGNAL_REVIEW")
     [ -f "$PLIST_PAPER_MONTHLY" ] && LABELS+=("$LABEL_PAPER_MONTHLY")
     [ -f "$PLIST_WIKI_INDEX" ] && LABELS+=("$LABEL_WIKI_INDEX")
+    [ -f "$PLIST_EXIT_POLICY" ] && LABELS+=("$LABEL_EXIT_POLICY")
     [ -f "$PLIST_OPS_PROBE" ] && LABELS+=("$LABEL_OPS_PROBE")
 
     for label in "${LABELS[@]}"; do
@@ -1156,6 +1227,14 @@ cmd_logs() {
         echo ""
         echo "── wiki_index.err ──"
         tail -n 30 "$LOG_WIKI_INDEX_ERR" 2>/dev/null || echo "(없음)"
+    fi
+    if [ -f "$LOG_EXIT_POLICY_OUT" ] || [ -f "$LOG_EXIT_POLICY_ERR" ]; then
+        echo ""
+        echo "── exit_policy_report.out ──"
+        tail -n 40 "$LOG_EXIT_POLICY_OUT" 2>/dev/null || echo "(없음)"
+        echo ""
+        echo "── exit_policy_report.err ──"
+        tail -n 30 "$LOG_EXIT_POLICY_ERR" 2>/dev/null || echo "(없음)"
     fi
 }
 
@@ -1262,7 +1341,7 @@ cmd_uninstall() {
     launchctl unload "$PLIST_LOG_ROTATE" 2>/dev/null || true
     launchctl unload "$PLIST_PRIVATE_BACKUP" 2>/dev/null || true
     launchctl unload "$PLIST_OPS_PROBE" 2>/dev/null || true
-    rm -f "$PLIST_DATA_API" "$PLIST_PRIVATE_DATA_API" "$PLIST_WATCH" "$PLIST_TG" "$PLIST_PAPER" "$PLIST_WEEKLY" "$PLIST_MARKET_COLLECTOR" "$PLIST_LOG_ROTATE" "$PLIST_PRIVATE_BACKUP" "$PLIST_OPS_PROBE" "$PLIST_WIKI_INDEX"
+    rm -f "$PLIST_DATA_API" "$PLIST_PRIVATE_DATA_API" "$PLIST_WATCH" "$PLIST_TG" "$PLIST_PAPER" "$PLIST_WEEKLY" "$PLIST_MARKET_COLLECTOR" "$PLIST_LOG_ROTATE" "$PLIST_PRIVATE_BACKUP" "$PLIST_OPS_PROBE" "$PLIST_WIKI_INDEX" "$PLIST_EXIT_POLICY"
     echo "  ✅ plist 파일 삭제"
     echo ""
     echo "완전히 제거되었습니다. 데이터(wiki, LanceDB, 로그)는 그대로 보존됩니다."
@@ -1296,6 +1375,7 @@ AI Agent 서비스 관리
   - Private API: http://127.0.0.1:8091 (로컬 전용, Bearer 인증)
   - 공개 시장 데이터 수집: 매일 16:20 지수·ticker·factor·universe 캐시 갱신
   - wiki 인덱싱: 매일 17:30 RAG 증분 인덱싱 + vault index.md 재생성
+  - 청산 정책 비교: 매월 1일 17:20 리포트(판정만, 기준 충족 시 텔레그램)
   - Paper:  http://localhost:8092  (5단계 검증 사이트, v3.18~)
   - 텔레그램: 봇 채팅창 (.env에 토큰 + user_id 설정 시)
   - 터미널 안 열어도 됨

@@ -138,6 +138,25 @@ def test_wiki_index_runs_daily_and_is_managed():
     assert "&&" not in cmd and "<string>\"" in cmd
     assert "<key>Hour</key>\n        <integer>17</integer>" in plist
     for snippet in ('write_plist_wiki_index\n', 'launchctl load "$PLIST_WIKI_INDEX"',
-                    'launchctl unload "$PLIST_WIKI_INDEX"', 'LABELS+=("$LABEL_WIKI_INDEX")',
-                    '"$PLIST_WIKI_INDEX"\n    echo "  ✅ plist 파일 삭제"'):
+                    'launchctl unload "$PLIST_WIKI_INDEX"', 'LABELS+=("$LABEL_WIKI_INDEX")'):
         assert snippet in SCRIPT, snippet
+    assert '"$PLIST_WIKI_INDEX"' in _uninstall_rm_line()
+
+
+def test_exit_policy_report_runs_monthly_and_is_managed():
+    """청산 정책 비교(2026-12-17): 매월 1일 판정만. 규칙 변경은 사람 승인."""
+    assert 'LABEL_EXIT_POLICY="com.hyunjun.ai-agent.exit-policy-report"' in SCRIPT
+    plist = SCRIPT[SCRIPT.index("write_plist_exit_policy()") : SCRIPT.index("write_plist_paper_monthly()")]
+    assert "<string>${SCRIPTS}/exit_policy_compare.py</string>" in plist
+    assert "<string>--report</string>" in plist and "<string>--notify</string>" in plist
+    assert "<key>Day</key>\n        <integer>1</integer>" in plist
+    assert "<key>Minute</key>\n        <integer>20</integer>" in plist
+    for snippet in ('write_plist_exit_policy\n', 'launchctl load "$PLIST_EXIT_POLICY"',
+                    'launchctl unload "$PLIST_EXIT_POLICY"', 'LABELS+=("$LABEL_EXIT_POLICY")'):
+        assert snippet in SCRIPT, snippet
+    assert '"$PLIST_EXIT_POLICY"' in _uninstall_rm_line()
+
+
+def _uninstall_rm_line() -> str:
+    body = SCRIPT[SCRIPT.index("cmd_uninstall()") : SCRIPT.index("cmd_help()")]
+    return next(line for line in body.splitlines() if line.strip().startswith('rm -f "$PLIST_DATA_API"'))

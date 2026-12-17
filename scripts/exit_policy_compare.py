@@ -26,9 +26,18 @@
   - 표본이 작다. 전후반 분할·재표집 1위 비율이 흔들리면 결론을 내리지 말 것.
   - 국면 판정은 매수 **전날까지**의 KOSPI 종가로 한다(look-ahead 차단).
 
+채택 기준 (2026-12-17 사전 등록 — 결과를 본 뒤 바꾸지 않는다)
+  후보 `B_국면별`을 현 규칙 기간(`--since` = RULES_SINCE) 표본에서 아래 **모두** 충족 시 '채택 검토':
+    ① 현행과 결과가 갈린 거래 ≥ 20건   (첫 실행: 3건 — 몇 건이 결론을 좌우하지 않게)
+    ② 현행 대비 합계 차 > 0
+    ③ 전반·후반 모두 1위가 후보
+    ④ 재표집 1위 비율 ≥ 70%            (첫 실행: 53.7%)
+  충족해도 자동 적용하지 않는다. 사람 승인 → exit_rules 변경 → RULES_SINCE 갱신 → 위키·log.
+
 사용:
     .venv/bin/python scripts/exit_policy_compare.py
     .venv/bin/python scripts/exit_policy_compare.py --horizon 40 --since 2026-07-23
+    .venv/bin/python scripts/exit_policy_compare.py --report --notify   # 월간 자동 실행용
 """
 from __future__ import annotations
 
@@ -43,6 +52,13 @@ DEFAULT_HORIZON = 60
 MA_WINDOW = 200
 RULE_EXIT_REASONS = {"손절", "익절"}   # trade_analytics._classify_reason 중 청산 규칙이 낸 것
 KIUM_SLOTS = {"키움", "키움봇"}
+
+# 채택 기준 — 사전 등록(2026-12-17). 값을 바꾸면 그 사실과 이유를 위키 log에 남길 것.
+ADOPTION_CANDIDATE = "B_국면별"
+ADOPTION_BASE = "현행"
+ADOPTION_MIN_DIFF_TRADES = 20
+ADOPTION_MIN_BOOT_PCT = 70.0
+ADOPTION_REGISTERED = "2026-12-17"
 
 
 # ─── 시뮬레이션 (순수) ───────────────────────────────
@@ -182,6 +198,35 @@ def paired_diff(matrix: dict[str, list[dict]], base: str = "현행") -> dict[str
     return out
 
 
+def adoption_verdict(trades: list[dict], matrix: dict[str, list[dict]], *,
+                     candidate: str = ADOPTION_CANDIDATE, base: str = ADOPTION_BASE,
+                     min_diff: int = ADOPTION_MIN_DIFF_TRADES,
+                     min_boot: float = ADOPTION_MIN_BOOT_PCT, rounds: int = 1000) -> dict:
+    """사전 등록된 채택 기준 판정(순수). 판정만 하고 아무것도 바꾸지 않는다."""
+    d = paired_diff(matrix, base)[candidate]
+    halves = split_halves(trades, matrix)
+    boot = bootstrap_wins(matrix, rounds=rounds).get(candidate, 0.0)
+    diff_n = d["better"] + d["worse"]
+    checks = [
+        ("결과가 갈린 거래", f"{diff_n}건", f"≥ {min_diff}건", diff_n >= min_diff),
+        ("현행 대비 합계 차", f"{d['total_diff']*100:+.1f}%p", "> 0", d["total_diff"] > 0),
+        ("전·후반 1위", (f"{halves['first']} / {halves['second']}" if halves["usable"]
+                        else halves["reason"]), f"둘 다 {candidate}",
+         bool(halves["usable"] and halves["first"] == candidate == halves["second"])),
+        ("재표집 1위 비율", f"{boot}%", f"≥ {min_boot}%", boot >= min_boot),
+    ]
+    return {"candidate": candidate, "met": all(c[3] for c in checks), "checks": checks}
+
+
+def render_verdict(v: dict) -> str:
+    L = [f"■ 채택 기준 판정 — 후보 {v['candidate']} (사전 등록 {ADOPTION_REGISTERED})"]
+    for name, val, th, ok in v["checks"]:
+        L.append(f"  {'✅' if ok else '❌'} {name}: {val} (기준 {th})")
+    L.append("  → " + ("**기준 충족 — 채택 검토 대상.** 자동 적용 안 함: 승인 → exit_rules 변경 → "
+                       "RULES_SINCE 갱신 → 위키·log" if v["met"] else "기준 미충족 — 현행 유지"))
+    return "\n".join(L)
+
+
 # ─── 렌더 (순수) ─────────────────────────────────────
 
 def _fmt_row(name: str, s: dict) -> str:
@@ -290,17 +335,61 @@ def load_trades(db_path=None, *, horizon: int = DEFAULT_HORIZON,
                     "short": sum(t["short"] for t in trades)}
 
 
+def telegram_summary(v: dict, info: dict, since: Optional[str]) -> str:
+    """기준 충족 시 보낼 짧은 알림(순수)."""
+    lines = [f"🔔 청산 정책 채택 기준 충족 — {v['candidate']}",
+             f"표본 {info['paths']}건 (매도일 {since or '전체'}~, horizon {info['horizon']}거래일)"]
+    lines += [f"✅ {name}: {val}" for name, val, _th, _ok in v["checks"]]
+    lines.append("자동 적용 안 함. 리포트 확인 후 승인 여부 결정 → RULES_SINCE 갱신 필요.")
+    return "\n".join(lines)
+
+
+def _default_since() -> Optional[str]:
+    try:
+        from paper_weekly_report import RULES_SINCE
+        return RULES_SINCE.isoformat()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _write_report(text: str) -> "object":
+    from datetime import date
+    from storage_paths import PATHS
+    out_dir = PATHS.reports_dir / "exit_policy"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"{date.today().isoformat()}.txt"
+    path.write_text(text + "\n", encoding="utf-8")
+    return path
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="익절 vs 트레일링 우선순위 정책 비교 (판정만)")
     ap.add_argument("--db")
     ap.add_argument("--horizon", type=int, default=DEFAULT_HORIZON, help="매수 후 최대 관찰 거래일")
     ap.add_argument("--since", help="실제 매도일 YYYY-MM-DD 이후만 (예: RULES_SINCE 2026-07-23)")
+    ap.add_argument("--report", action="store_true",
+                    help="월간 모드: --since 기본값을 RULES_SINCE로, 결과를 reports/exit_policy/에 저장")
+    ap.add_argument("--notify", action="store_true", help="채택 기준을 충족할 때만 텔레그램 알림")
     args = ap.parse_args(argv)
-    trades, info = load_trades(args.db, horizon=args.horizon, since=args.since)
+    since = args.since or (_default_since() if args.report else None)
+    trades, info = load_trades(args.db, horizon=args.horizon, since=since)
     if not trades:
         print("평가할 라운드트립이 없습니다.", info)
         return 0
-    print(render(trades, run_matrix(trades), info))
+    matrix = run_matrix(trades)
+    verdict = adoption_verdict(trades, matrix)
+    text = render(trades, matrix, info) + "\n\n" + render_verdict(verdict)
+    if since:
+        text = f"(매도일 {since} 이후 표본)\n" + text
+    print(text)
+    if args.report:
+        print(f"\n📄 저장: {_write_report(text)}")
+    if args.notify and verdict["met"]:
+        try:
+            import telegram_notify
+            telegram_notify.send(telegram_summary(verdict, info, since))
+        except Exception as exc:  # noqa: BLE001 — 알림 실패가 리포트를 막지 않게
+            print(f"텔레그램 발송 실패: {exc}")
     return 0
 
 

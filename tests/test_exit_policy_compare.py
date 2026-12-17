@@ -89,3 +89,35 @@ def test_matrix_summary_and_stability_shapes():
     out = epc.render(trades, m, {"paths": 6, "excluded": 0, "no_price": 0, "capped": 0,
                                  "short": 0, "horizon": 60})
     assert "현행 대비" in out and "200일선" in out
+
+
+def _verdict_fixture(n_diff, cand_win=True):
+    """후보만 갈리는 거래 n_diff건 + 동일 거래 몇 건."""
+    up = {"path": path(5, 21, 40, 33), "entry": E, "slot": "키움",
+          "above_ma": True if cand_win else False}
+    same = {"path": path(-8), "entry": E, "slot": "콴텍", "above_ma": False}
+    return [up] * n_diff + [same] * 4
+
+
+def test_adoption_not_met_with_few_differing_trades():
+    trades = _verdict_fixture(3)
+    v = epc.adoption_verdict(trades, epc.run_matrix(trades), rounds=50)
+    assert not v["met"]
+    assert v["checks"][0][3] is False          # 갈린 거래 3건 < 20
+
+
+def test_adoption_met_only_when_all_checks_pass():
+    # 후보가 이기는 거래를 앞뒤에 고르게 → 전·후반 모두 후보, 재표집도 후보 우세
+    up = {"path": path(5, 21, 40, 33), "entry": E, "slot": "콴텍", "above_ma": True}
+    same = {"path": path(-8), "entry": E, "slot": "콴텍", "above_ma": False}
+    trades = [up, same] * 25
+    m = epc.run_matrix(trades, {k: epc.POLICIES[k] for k in ("현행", "B_국면별")})
+    v = epc.adoption_verdict(trades, m, rounds=200)
+    assert v["met"], v["checks"]
+    assert "기준 충족" in epc.render_verdict(v)
+    assert "자동 적용 안 함" in epc.telegram_summary(v, {"paths": 50, "horizon": 60}, "2026-07-23")
+
+
+def test_adoption_criteria_are_pre_registered_constants():
+    assert (epc.ADOPTION_CANDIDATE, epc.ADOPTION_MIN_DIFF_TRADES, epc.ADOPTION_MIN_BOOT_PCT) == \
+        ("B_국면별", 20, 70.0)
